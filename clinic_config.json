@@ -1,0 +1,67 @@
+{
+  "clinic": {
+    "name": "Sree Clinic",
+    "name_ml": "ശ്രീ ക്ലിനിക്",
+    "receptionist_name_ml": "മീര",
+    "timezone": "Asia/Kolkata",
+    "address_ml": "MG Road, കോട്ടയം"
+  },
+  "slot_minutes": 15,
+  "booking_horizon_days": 14,
+  "min_lead_minutes": 30,
+  "max_slots_offered": 3,
+  "working_hours": {
+    "mon": [["09:00", "13:00"], ["16:00", "19:00"]],
+    "tue": [["09:00", "13:00"], ["16:00", "19:00"]],
+    "wed": [["09:00", "13:00"], ["16:00", "19:00"]],
+    "thu": [["09:00", "13:00"], ["16:00", "19:00"]],
+    "fri": [["09:00", "13:00"], ["16:00", "19:00"]],
+    "sat": [["09:00", "13:00"]],
+    "sun": []
+  },
+  "holidays": ["2026-12-25"],
+  "doctors": [
+    {
+      "id": "dr_anil",
+      "display_name": "Dr. Anil Kumar",
+      "display_name_ml": "ഡോക്ടർ അനിൽ കുമാർ",
+      "specialty": "General Physician",
+      "specialty_ml": "ജനറൽ ഫിസിഷ്യൻ",
+      "aliases": ["anil", "anil kumar", "അനിൽ", "അനിൽ കുമാർ", "general"],
+      "calendar_id": "REPLACE_ME@group.calendar.google.com",
+      "working_hours": null
+    },
+    {
+      "id": "dr_lakshmi",
+      "display_name": "Dr. Lakshmi Nair",
+      "display_name_ml": "ഡോക്ടർ ലക്ഷ്മി നായർ",
+      "specialty": "Paediatrician",
+      "specialty_ml": "കുട്ടികളുടെ ഡോക്ടർ",
+      "aliases": ["lakshmi", "lakshmi nair", "ലക്ഷ്മി", "child", "kids", "കുട്ടി"],
+      "calendar_id": "REPLACE_ME_2@group.calendar.google.com",
+      "working_hours": { "mon": [["10:00", "13:00"]], "wed": [["10:00", "13:00"]], "fri": [["16:00", "19:00"]] }
+    }
+  ],
+  "keyterms": ["Sree Clinic", "ശ്രീ ക്ലിനിക്", "Anil Kumar", "Lakshmi Nair", "appointment", "paediatrician"],
+  "speech": {
+    "language_code": "ml-IN",
+    "stt_model": "saaras:v4",
+    "stt_mode": "codemix",
+    "stt_stream_type": "fast",
+    "stt_silence_duration_ms": 700,
+    "stt_min_speech_duration_ms": 250,
+    "stt_vad_threshold": 0.3,
+    "tts_model": "bulbul:v3",
+    "tts_speaker": "pooja",
+    "tts_pace": 1.0,
+    "tts_enable_preprocessing": true
+  },
+  "greeting_ml": "നമസ്കാരം, ശ്രീ ക്ലിനിക്കിലേക്ക് സ്വാഗതം. ഞാൻ മീര. എങ്ങനെ സഹായിക്കണം?",
+  "fillers": [
+    { "id": "greeting", "text": "നമസ്കാരം, ശ്രീ ക്ലിനിക്കിലേക്ക് സ്വാഗതം. ഞാൻ മീര. എങ്ങനെ സഹായിക്കണം?" },
+    { "id": "checking", "text": "ഒരു നിമിഷം, ഞാൻ ചെക്ക് ചെയ്യാം..." },
+    { "id": "booking", "text": "ശരി, ഞാൻ ബുക്ക് ചെയ്യുകയാണ്, ഒരു നിമിഷം..." },
+    { "id": "still_there", "text": "ഹലോ, നിങ്ങൾ ലൈനിൽ ഉണ്ടോ?" },
+    { "id": "tech_error", "text": "ക്ഷമിക്കണം, ഒരു ചെറിയ technical പ്രശ്നം ഉണ്ട്. ഞങ്ങളുടെ staff നിങ്ങളെ തിരിച്ചു വിളിക്കും." }
+  ]
+}

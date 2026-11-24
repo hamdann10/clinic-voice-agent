@@ -1,0 +1,9 @@
+.venv/
+.env
+credentials/
+logs/
+static/audio/*.wav
+tests/fixtures/*.wav
+__pycache__/
+*.pyc
+.DS_Store
