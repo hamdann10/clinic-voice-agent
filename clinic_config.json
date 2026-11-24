@@ -28,7 +28,7 @@
       "specialty": "General Physician",
       "specialty_ml": "ജനറൽ ഫിസിഷ്യൻ",
       "aliases": ["anil", "anil kumar", "അനിൽ", "അനിൽ കുമാർ", "general"],
-      "calendar_id": "REPLACE_ME@group.calendar.google.com",
+      "calendar_id": "50c356038a0dd3159e06ea1b428bf023d7252c9e5df07647d20438709fceaed8@group.calendar.google.com",
       "working_hours": null
     },
     {
@@ -38,7 +38,7 @@
       "specialty": "Paediatrician",
       "specialty_ml": "കുട്ടികളുടെ ഡോക്ടർ",
       "aliases": ["lakshmi", "lakshmi nair", "ലക്ഷ്മി", "child", "kids", "കുട്ടി"],
-      "calendar_id": "REPLACE_ME_2@group.calendar.google.com",
+      "calendar_id": "50c356038a0dd3159e06ea1b428bf023d7252c9e5df07647d20438709fceaed8@group.calendar.google.com",
       "working_hours": { "mon": [["10:00", "13:00"]], "wed": [["10:00", "13:00"]], "fri": [["16:00", "19:00"]] }
     }
   ],
