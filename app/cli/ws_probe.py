@@ -30,7 +30,7 @@ FRAME_MS = 100
 TRAILING_SILENCE_MS = 2000
 PROBE_TIMEOUT_S = 25.0
 E2E_LIMIT_MS = 4000
-BARGE_IN_DELAY_S = 800.0
+BARGE_IN_DELAY_S = 0.8
 CLIENT_VERSION = "0.1.0"
 ORIGIN = "http://127.0.0.1:8000"
 DEFAULT_WS_URL = "ws://127.0.0.1:8000/ws"
@@ -66,6 +66,7 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
     pcm, fmt = read_wav_pcm(Path(args.wav))
     frame_bytes = fmt.bytes_for_ms(FRAME_MS)
     barge_pcm = b""
+    barge_fmt = fmt
     barge_frame_bytes = frame_bytes
     barge_mode = args.barge_in_wav is not None
     if barge_mode:
@@ -142,6 +143,13 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
         for block in chunk_bytes(barge_pcm, barge_frame_bytes):
             await ws.send(block)
             await asyncio.sleep(FRAME_MS / 1000.0)
+        # Trailing silence lets the server VAD close the interrupting utterance
+        # (without it the second transcript never finalizes).
+        for block in chunk_bytes(
+            silence(barge_fmt, TRAILING_SILENCE_MS), barge_frame_bytes
+        ):
+            await ws.send(block)
+            await asyncio.sleep(FRAME_MS / 1000.0)
 
     async def wait_for_barge() -> None:
         deadline = time.monotonic() + PROBE_TIMEOUT_S
@@ -214,7 +222,7 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
             send_done.set()
 
             if barge_mode:
-                await asyncio.wait_for(wait_for_barge(), timeout=PROBE_TIMEOUT_S)
+                await wait_for_barge()
                 barge_ok = barge_clear_turn is not None and barge_frames_ge_2 >= 1
                 if not barge_ok:
                     print("PROBE FAIL barge_in_not_observed")
