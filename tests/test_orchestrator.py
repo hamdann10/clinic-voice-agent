@@ -1,0 +1,431 @@
+import asyncio
+import json
+import time
+from typing import AsyncIterator
+
+import pytest
+
+from app.brain.receptionist import (
+    BrainTextDelta,
+    BrainToolFinished,
+    BrainToolStarted,
+    BrainTurnComplete,
+    ConversationState,
+)
+from app.config import ClinicConfig
+from app.pipeline.metrics import MetricsSink
+from app.pipeline.orchestrator import VoiceSession
+from app.speech.audio_format import BROWSER_INPUT, BROWSER_OUTPUT
+from app.speech.stt_sarvam import STTSpeechStarted, STTFinal
+from app.transport.base import AudioTransport
+from app.transport.protocol import (
+    ClientStop,
+    ServerAudioEnd,
+    ServerAudioStart,
+    ServerClear,
+    ServerState,
+    ServerTranscript,
+)
+
+
+FILLER_CHECKING_PCM = bytes([0x02]) * 4800
+
+
+class FakeTransport(AudioTransport):
+    input_format = BROWSER_INPUT
+    output_format = BROWSER_OUTPUT
+    MAX_FRAME_BYTES = 6400
+
+    def __init__(self) -> None:
+        self.incoming_queue: asyncio.Queue = asyncio.Queue()
+        self.sent_events: list = []
+        self.sent_frames: list[tuple[int, bytes]] = []
+        self.accepted = False
+        self.closed = False
+
+    async def accept(self) -> None:
+        self.accepted = True
+
+    async def incoming(self) -> AsyncIterator[object]:
+        while True:
+            item = await self.incoming_queue.get()
+            if item is None:
+                return
+            yield item
+
+    async def send_audio(self, pcm: bytes, turn_id: int) -> None:
+        if self.closed:
+            return
+        self.sent_frames.append((turn_id, pcm))
+
+    async def send_event(self, event) -> None:
+        if self.closed:
+            return
+        self.sent_events.append(event)
+
+    async def clear_playback(self, turn_id: int) -> None:
+        if self.closed:
+            return
+        await self.send_event(ServerClear(turn_id=turn_id))
+
+    async def close(self, code: int = 1000, reason: str = "") -> None:
+        self.closed = True
+
+
+class FakeSTT:
+    def __init__(self, script: list | None = None) -> None:
+        self._script = list(script or [])
+        self._idx = 0
+        self._end = asyncio.Event()
+        self.send_audio_calls: list[bytes] = []
+        self.close_called = False
+        self.connect_called = False
+
+    async def connect(self) -> None:
+        self.connect_called = True
+
+    async def send_audio(self, chunk: bytes) -> None:
+        self.send_audio_calls.append(chunk)
+
+    async def events(self) -> AsyncIterator[object]:
+        while True:
+            if self._idx < len(self._script):
+                yield self._script[self._idx]
+                self._idx += 1
+                continue
+            try:
+                await asyncio.wait_for(self._end.wait(), timeout=0.05)
+            except asyncio.TimeoutError:
+                continue
+            return
+
+    async def close(self) -> None:
+        self.close_called = True
+        self._end.set()
+
+
+class FakeTTS:
+    CHUNK_BYTES = 4800
+
+    def __init__(self, texts: list[str] | None = None) -> None:
+        self._texts = list(texts or [])
+        self._idx = 0
+        self.warm_called = False
+        self.aclose_called = False
+        self.sent_audio: list[bytes] = []
+
+    async def warm(self) -> None:
+        self.warm_called = True
+
+    def synthesize_stream(self, text_chunks):
+        async def agen():
+            while True:
+                if self._idx < len(self._texts):
+                    self._idx += 1
+                    for i in range(2):
+                        pcm = bytes([0x40 + i]) * self.CHUNK_BYTES
+                        self.sent_audio.append(pcm)
+                        yield pcm
+                        await asyncio.sleep(0.05)
+                else:
+                    return
+
+        return agen()
+
+    async def aclose(self) -> None:
+        self.aclose_called = True
+
+
+class FakeFillerBank:
+    def __init__(self, clips: dict) -> None:
+        self._clips = dict(clips)
+
+    def get(self, filler_id: str) -> bytes:
+        return self._clips[filler_id]
+
+
+class ScriptedBrain:
+    def __init__(self, script: list) -> None:
+        self.script = [list(turn) for turn in script]
+        self.states: list[ConversationState] = []
+
+    def start(self, state: ConversationState) -> None:
+        self.states.append(state)
+        state.messages.append({"role": "assistant", "content": "നമസ്കാരം"})
+
+    def note_not_understood(self, state: ConversationState) -> None:
+        state.failed_understandings += 1
+        self.states.append(state)
+
+    async def respond(self, state: ConversationState, user_text: str):
+        turn = self.script.pop(0) if self.script else []
+        for event in turn:
+            yield event
+
+
+async def wait_until(cond, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if cond():
+            return True
+        await asyncio.sleep(0.01)
+    return False
+
+
+def build_session(
+    transport: FakeTransport,
+    stt: FakeSTT,
+    tts: FakeTTS,
+    brain: ScriptedBrain,
+    metrics,
+    cfg: ClinicConfig,
+) -> VoiceSession:
+    return VoiceSession(
+        transport=transport,
+        stt_factory=lambda fmt: stt,
+        tts_factory=lambda fmt: tts,
+        brain=brain,
+        fillers=FakeFillerBank(
+            {
+                "greeting": b"\x01" * 4800,
+                "checking": FILLER_CHECKING_PCM,
+                "booking": bytes([0x03]) * 4800,
+                "still_there": bytes([0x04]) * 4800,
+                "tech_error": bytes([0x05]) * 4800,
+            }
+        ),
+        cfg=cfg,
+        metrics=metrics,
+        session_id="sess_test",
+        max_session_s=900,
+    )
+
+
+async def test_greeting_plays_as_turn_0(tmp_path, cfg):
+    transport = FakeTransport()
+    stt = FakeSTT()
+    tts = FakeTTS()
+    brain = ScriptedBrain([])
+    metrics = MetricsSink(tmp_path / "metrics.jsonl")
+    session = build_session(transport, stt, tts, brain, metrics, cfg)
+
+    run_task = asyncio.create_task(session.run())
+    ok = await wait_until(
+        lambda: any(
+            isinstance(e, ServerAudioEnd) and e.turn_id == 0
+            for e in transport.sent_events
+        )
+    )
+    assert ok
+    assert any(
+        isinstance(e, ServerAudioStart) and e.turn_id == 0
+        for e in transport.sent_events
+    )
+    turn0_frames = [f for f in transport.sent_frames if f[0] == 0]
+    assert len(turn0_frames) >= 1
+    assert len(turn0_frames[0][1]) <= 4800
+
+    transport.incoming_queue.put_nowait(ClientStop(type="stop"))
+    await asyncio.wait_for(run_task, timeout=1.0)
+    assert stt.close_called
+    assert transport.accepted
+
+
+async def test_final_transcript_runs_turn_and_writes_metrics(tmp_path, cfg):
+    transport = FakeTransport()
+    stt = FakeSTT([STTFinal(utterance_idx=0, text="നമസ്കാരം, എനിക്ക് appointment വേണം")])
+    tts = FakeTTS(["നമസ്കാരം, എനിക്ക് appointment വേണം"])
+    brain = ScriptedBrain(
+        [
+            [
+                BrainTextDelta(text="നമസ്കാരം, എനിക്ക് appointment വേണം"),
+                BrainTurnComplete(
+                    spoken_text="നമസ്കാരം, എനിക്ക് appointment വേണം",
+                    llm_first_token_ms=0.05,
+                    fallback_used=False,
+                ),
+            ]
+        ]
+    )
+    metrics = MetricsSink(tmp_path / "metrics.jsonl")
+    session = build_session(transport, stt, tts, brain, metrics, cfg)
+
+    run_task = asyncio.create_task(session.run())
+    ok = await wait_until(
+        lambda: any(
+            isinstance(e, ServerTranscript)
+            and e.final
+            and e.role == "assistant"
+            and e.turn_id == 1
+            for e in transport.sent_events
+        )
+    )
+    assert ok
+
+    states = [e for e in transport.sent_events if isinstance(e, ServerState)]
+    assert any(s.state == "thinking" for s in states)
+    assert any(s.state == "speaking" for s in states)
+
+    turn1_frames = [f for f in transport.sent_frames if f[0] == 1]
+    assert len(turn1_frames) >= 1
+
+    metrics_path = tmp_path / "metrics.jsonl"
+    ok = await wait_until(
+        lambda: metrics_path.exists() and metrics_path.read_text().strip() != ""
+    )
+    assert ok
+    data = json.loads(metrics_path.read_text().strip())
+    assert data["turn_id"] == 1
+    assert data["llm_first_token_ms"] is not None
+
+    transport.incoming_queue.put_nowait(ClientStop(type="stop"))
+    await asyncio.wait_for(run_task, timeout=1.0)
+
+
+async def test_tool_call_plays_checking_filler_before_tts(tmp_path, cfg):
+    transport = FakeTransport()
+    stt = FakeSTT([STTFinal(utterance_idx=0, text="എനിക്ക് appointment വേണം")])
+    tts = FakeTTS(["ശരി", "ശരി"])
+    brain = ScriptedBrain(
+        [
+            [
+                BrainToolStarted(name="check_availability", arguments={}),
+                BrainToolFinished(
+                    name="check_availability",
+                    result={
+                        "ok": True,
+                        "date": "2026-11-25",
+                        "slots": [],
+                        "total_free": 0,
+                    },
+                    duration_ms=1.0,
+                ),
+                BrainTextDelta(text="ശരി"),
+                BrainTurnComplete(
+                    spoken_text="ശരി", llm_first_token_ms=0.05, fallback_used=False
+                ),
+            ]
+        ]
+    )
+    metrics = MetricsSink(tmp_path / "metrics.jsonl")
+    session = build_session(transport, stt, tts, brain, metrics, cfg)
+
+    run_task = asyncio.create_task(session.run())
+    ok = await wait_until(
+        lambda: any(
+            isinstance(e, ServerTranscript) and e.final and e.role == "assistant"
+            for e in transport.sent_events
+        )
+    )
+    assert ok
+
+    filler_frame = next(
+        f for f in transport.sent_frames if f[0] == 1 and f[1][0] == 0x02
+    )
+    tts_frames = [f for f in transport.sent_frames if f[0] == 1 and f[1][0] == 0x40]
+    assert len(tts_frames) >= 1
+    assert transport.sent_frames.index(filler_frame) < transport.sent_frames.index(
+        tts_frames[0]
+    )
+
+    transport.incoming_queue.put_nowait(ClientStop(type="stop"))
+    await asyncio.wait_for(run_task, timeout=1.0)
+
+
+async def test_barge_in_cancels_turn_and_starts_next(tmp_path, cfg):
+    transport = FakeTransport()
+    stt = FakeSTT(
+        [
+            STTFinal(utterance_idx=0, text="നമസ്കാരം, എനിക്ക് appointment വേണം"),
+            STTSpeechStarted(utterance_idx=1),
+            STTFinal(utterance_idx=2, text="എനിക്ക് doctor-നോട് സംസാരിക്കണം"),
+        ]
+    )
+    tts = FakeTTS(["നമസ്കാരം", "നമസ്കാരം"])
+    brain = ScriptedBrain(
+        [
+            [
+                BrainTextDelta(text="നമസ്കാരം"),
+                BrainTurnComplete(
+                    spoken_text="നമസ്കാരം",
+                    llm_first_token_ms=0.05,
+                    fallback_used=False,
+                ),
+            ],
+            [
+                BrainTextDelta(text="ശരി"),
+                BrainTurnComplete(
+                    spoken_text="ശരി", llm_first_token_ms=0.05, fallback_used=False
+                ),
+            ],
+        ]
+    )
+    metrics = MetricsSink(tmp_path / "metrics.jsonl")
+    session = build_session(transport, stt, tts, brain, metrics, cfg)
+
+    run_task = asyncio.create_task(session.run())
+
+    ok = await wait_until(
+        lambda: session._current_metrics is not None and session._current_metrics.turn_id == 1
+    )
+    turn1_metrics = session._current_metrics
+    assert turn1_metrics is not None
+
+    ok = await wait_until(
+        lambda: any(
+            isinstance(e, ServerClear) and e.turn_id == 1 for e in transport.sent_events
+        )
+    )
+    assert ok
+    assert turn1_metrics.interrupted is True
+
+    await wait_until(lambda: any(f[0] == 2 for f in transport.sent_frames))
+    turn1_frames = [f for f in transport.sent_frames if f[0] == 1]
+    assert not turn1_frames
+
+    transport.incoming_queue.put_nowait(ClientStop(type="stop"))
+    await asyncio.wait_for(run_task, timeout=1.0)
+
+
+async def test_empty_final_is_not_a_turn(tmp_path, cfg):
+    transport = FakeTransport()
+    stt = FakeSTT([STTFinal(utterance_idx=0, text="")])
+    tts = FakeTTS()
+    brain = ScriptedBrain([])
+    metrics = MetricsSink(tmp_path / "metrics.jsonl")
+    session = build_session(transport, stt, tts, brain, metrics, cfg)
+
+    run_task = asyncio.create_task(session.run())
+    ok = await wait_until(
+        lambda: bool(brain.states) and brain.states[-1].failed_understandings == 1
+    )
+    assert ok
+
+    transport.incoming_queue.put_nowait(ClientStop(type="stop"))
+    await asyncio.wait_for(run_task, timeout=1.0)
+
+    assistant_finals = [
+        e
+        for e in transport.sent_events
+        if isinstance(e, ServerTranscript) and e.final and e.role == "assistant"
+    ]
+    assert assistant_finals == []
+    assert session._state == "listening"
+
+
+async def test_client_stop_ends_session(tmp_path, cfg):
+    transport = FakeTransport()
+    stt = FakeSTT()
+    tts = FakeTTS()
+    brain = ScriptedBrain([])
+    metrics = MetricsSink(tmp_path / "metrics.jsonl")
+    session = build_session(transport, stt, tts, brain, metrics, cfg)
+
+    run_task = asyncio.create_task(session.run())
+    ok = await wait_until(lambda: transport.accepted)
+    assert ok
+    await asyncio.sleep(0.1)
+
+    transport.incoming_queue.put_nowait(ClientStop(type="stop"))
+    await asyncio.wait_for(run_task, timeout=1.0)
+    assert stt.close_called

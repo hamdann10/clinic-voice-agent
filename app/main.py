@@ -1,12 +1,36 @@
 from contextlib import asynccontextmanager
+import logging
+import sys
+from pathlib import Path
 from typing import Any
+from uuid import uuid4
+from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI
+from fastapi import FastAPI, WebSocket
 from fastapi.responses import JSONResponse
+from starlette.staticfiles import StaticFiles
 
 from app import __version__
+from app.booking.base import build_booking_store
+from app.brain.llm import GroqLLMClient
+from app.brain.receptionist import ReceptionistBrain
+from app.brain.tools import ToolExecutor
+from app.clock import Clock, SystemClock
 from app.config import ClinicConfig, ConfigError, load_clinic_config
+from app.pipeline.metrics import MetricsSink
+from app.pipeline.orchestrator import VoiceSession
 from app.settings import Settings, get_settings
+from app.speech.audio_format import BROWSER_OUTPUT
+from app.speech.filler import FillerBank, filler_path
+from app.speech.stt_sarvam import SarvamSTTClient
+from app.speech.tts_sarvam import SarvamTTSClient
+from app.transport.base import TransportClosed
+from app.transport.browser_ws import BrowserWebSocketTransport
+
+STATIC_DIR = Path("static")
+STATIC_AUDIO_DIR = Path("static") / "audio"
+LOG_FILE = Path("logs/app.log")
+CLINIC_TZ = "Asia/Kolkata"
 
 
 def _validate_startup(settings: Settings) -> None:
@@ -21,21 +45,49 @@ def _validate_startup(settings: Settings) -> None:
             )
         if not settings.google_service_account_file.exists():
             raise ConfigError(
-                "service account file not found: "
-                f"{settings.google_service_account_file}"
+                f"service account file not found: {settings.google_service_account_file}"
             )
+
+
+def _configure_logging(settings: Settings) -> None:
+    root = logging.getLogger()
+    root.setLevel(getattr(logging, str(settings.log_level).upper(), logging.INFO))
+    if not any(
+        isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler)
+        for h in root.handlers
+    ):
+        stream_handler = logging.StreamHandler(sys.stdout)
+        stream_handler.setFormatter(
+            logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+        )
+        root.addHandler(stream_handler)
+    if not any(isinstance(h, logging.FileHandler) for h in root.handlers):
+        file_handler = logging.FileHandler(LOG_FILE)
+        file_handler.setFormatter(
+            logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+        )
+        root.addHandler(file_handler)
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
     cfg: ClinicConfig = load_clinic_config(settings.clinic_config_path)
     _validate_startup(settings)
+    _configure_logging(settings)
+    metrics = MetricsSink(settings.latency_log_path)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> Any:
-        # Milestone 1: config is validated eagerly above. Store/transport
-        # wiring is added in later milestones.
+        # Milestone 4: load the filler bank + shared booking store for sessions.
+        app.state.store = build_booking_store(
+            settings, cfg, SystemClock(ZoneInfo(CLINIC_TZ))
+        )
+        app.state.fillers = FillerBank(STATIC_AUDIO_DIR, BROWSER_OUTPUT)
+        app.state.fillers.load([filler.id for filler in cfg.fillers])
         yield
+        store = getattr(app.state, "store", None)
+        if store is not None:
+            await store.aclose()
 
     app = FastAPI(
         title="Clinic Voice Agent",
@@ -44,6 +96,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.settings = settings
     app.state.cfg = cfg
+    app.state.metrics = metrics
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
@@ -65,11 +118,75 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if not settings.google_service_account_file.exists():
                 problems.append("service_account_file_missing")
 
+        if not problems:
+            missing_fillers = [
+                filler.id
+                for filler in cfg.fillers
+                if not filler_path(STATIC_AUDIO_DIR, filler.id, BROWSER_OUTPUT).exists()
+            ]
+            if missing_fillers:
+                problems.append(
+                    "filler_missing:" + ",".join(missing_fillers)
+                )
+
         if problems:
             return JSONResponse(
                 status_code=503, content={"ready": False, "problems": problems}
             )
         return JSONResponse(status_code=200, content={"ready": True})
+
+    @app.websocket("/ws")
+    async def voice_websocket(websocket: WebSocket) -> None:
+        state = websocket.app.state
+        session_id = uuid4().hex[:12]
+        executor = ToolExecutor(
+            state.store, state.cfg, SystemClock(ZoneInfo(CLINIC_TZ)), session_id
+        )
+        brain = ReceptionistBrain(
+            GroqLLMClient(state.settings),
+            executor,
+            state.cfg,
+            SystemClock(ZoneInfo(CLINIC_TZ)),
+        )
+        transport = BrowserWebSocketTransport(
+            websocket,
+            {
+                f"http://127.0.0.1:{state.settings.port}",
+                f"http://localhost:{state.settings.port}",
+            },
+        )
+        session = VoiceSession(
+            transport=transport,
+            stt_factory=lambda fmt: SarvamSTTClient(
+                state.settings.sarvam_api_key.get_secret_value(),
+                state.cfg,
+                fmt,
+            ),
+            tts_factory=lambda fmt: SarvamTTSClient(
+                state.settings.sarvam_api_key.get_secret_value(),
+                state.cfg,
+                fmt,
+            ),
+            brain=brain,
+            fillers=state.fillers,
+            cfg=state.cfg,
+            metrics=state.metrics,
+            session_id=session_id,
+            max_session_s=state.settings.max_session_seconds,
+        )
+        try:
+            await session.run()
+        except TransportClosed:
+            # Handshake rejected (bad origin / missing start) or caller hung up.
+            logger.info("session_closed session_id=%s", session_id)
+        finally:
+            try:
+                await transport.close(code=1000, reason="session_end")
+            except Exception:  # noqa: BLE001 - best effort on a dead socket
+                pass
+
+    # Milestone 4: static UI is served last (API + WS routes take precedence).
+    app.mount("/", StaticFiles(directory="static", html=True), name="static")
 
     return app
 
