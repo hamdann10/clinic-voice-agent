@@ -27,7 +27,7 @@ from app.speech.stt_sarvam import (
     STTSpeechEnded,
     STTSpeechStarted,
 )
-from app.speech.tts_sarvam import TTSClient
+from app.speech.tts_sarvam import TTSClient, TTSError
 from app.transport.base import AudioTransport, TransportClosed
 from app.transport.protocol import (
     ClientPlaybackDone,
@@ -49,6 +49,11 @@ STTFactory = Callable[[AudioFormat], STTClient]
 TTSFactory = Callable[[AudioFormat], TTSClient]
 
 TURN_FRAME_MS = 100
+
+
+def _ascii(value: object) -> str:
+    """Keep every log payload encodable on a Windows cp1252 console."""
+    return str(value).encode("ascii", "backslashreplace").decode("ascii")
 
 
 class VoiceSession:
@@ -83,8 +88,11 @@ class VoiceSession:
         self._turn_task: asyncio.Task | None = None
         self._tts_task: asyncio.Task | None = None
         self._current_metrics: TurnMetrics | None = None
+        self._stt_client: STTClient | None = None
+        self._tts_client: TTSClient | None = None
         self._stt_failures = 0
         self._speech_end_at: float | None = None
+        self._session_started_at: float | None = None
 
         self._stop_event = asyncio.Event()
         self._idle_since: float | None = None
@@ -105,6 +113,7 @@ class VoiceSession:
         self.brain.start(self._conversation_state)
 
         self.turn_id = 0
+        self._session_started_at = time.perf_counter()
         await self._play_pcm(0, self.fillers.get("greeting"))
         await self._set_state("listening")
 
@@ -121,7 +130,7 @@ class VoiceSession:
                         return
                     if isinstance(item, ClientStop):
                         self._stop_event.set()
-                        await stt.close()
+                        await self._close_stt()
                         await self._cancel_turn_task()
                         return
                     if isinstance(item, ClientPlaybackDone):
@@ -129,64 +138,117 @@ class VoiceSession:
                             await self._set_state("listening")
                         continue
                     if isinstance(item, bytes):
-                        await stt.send_audio(item)
+                        client = self._stt_client
+                        if client is None:
+                            continue
+                        try:
+                            await client.send_audio(item)
+                        except Exception:  # noqa: BLE001 - audio is best effort
+                            logger.warning(
+                                "stt_send_failed session_id=%s",
+                                self.session_id,
+                            )
             except TransportClosed:
                 # The caller hung up: end the session quietly, not with an ASGI error.
                 logger.info("transport_closed %s", self.session_id)
                 self._stop_event.set()
-                await stt.close()
+                await self._close_stt()
                 await self._cancel_turn_task()
 
         async def pump_stt() -> None:
-            async for event in stt.events():
-                if self._stop_event.is_set():
+            while not self._stop_event.is_set():
+                client = self._stt_client
+                if client is None:
                     return
-                if isinstance(event, STTSpeechStarted):
-                    self._speech_end_at = None
-                    await self._handle_speech_started()
-                elif isinstance(event, STTPartial):
-                    await self.transport.send_event(
-                        ServerTranscript(
-                            role="user",
-                            text=event.text,
-                            final=False,
-                            turn_id=self.turn_id,
-                        )
-                    )
-                elif isinstance(event, STTSpeechEnded):
-                    # The caller stopped talking; the turn itself starts at STTFinal.
-                    self._speech_end_at = time.perf_counter()
-                elif isinstance(event, STTFinal):
-                    if event.text.strip():
-                        await self.transport.send_event(
-                            ServerTranscript(
-                                role="user",
-                                text=event.text,
-                                final=True,
-                                turn_id=self.turn_id,
+                reconnected = False
+                try:
+                    async for event in client.events():
+                        if self._stop_event.is_set():
+                            return
+                        if isinstance(event, STTSpeechStarted):
+                            self._speech_end_at = None
+                            await self._handle_speech_started()
+                        elif isinstance(event, STTPartial):
+                            await self.transport.send_event(
+                                ServerTranscript(
+                                    role="user",
+                                    text=event.text,
+                                    final=False,
+                                    turn_id=self.turn_id,
+                                )
                             )
-                        )
-                        await self._start_turn(event.text)
-                    else:
-                        self.brain.note_not_understood(self._conversation_state)
-                elif isinstance(event, STTFailure) and event.fatal:
-                    await self._handle_stt_failure(event)
+                        elif isinstance(event, STTSpeechEnded):
+                            # The caller stopped talking; the turn itself starts at STTFinal.
+                            self._speech_end_at = time.perf_counter()
+                        elif isinstance(event, STTFinal):
+                            if event.text.strip():
+                                await self.transport.send_event(
+                                    ServerTranscript(
+                                        role="user",
+                                        text=event.text,
+                                        final=True,
+                                        turn_id=self.turn_id,
+                                    )
+                                )
+                                await self._start_turn(event.text)
+                            else:
+                                self.brain.note_not_understood(
+                                    self._conversation_state
+                                )
+                        elif isinstance(event, STTFailure) and event.fatal:
+                            if not await self._handle_stt_failure(event):
+                                return
+                            # Switch to the reconnected client.
+                            reconnected = True
+                            break
+                except Exception as exc:  # noqa: BLE001 - event stream boundary
+                    logger.error(
+                        "stt_stream_failed session_id=%s error=%s",
+                        self.session_id,
+                        type(exc).__name__,
+                    )
+                    return
+                if not reconnected:
+                    return
 
         async def watchdog() -> None:
+            interval = max(0.02, min(1.0, self.INACTIVITY_PROMPT_S / 4.0))
             while not self._stop_event.is_set():
                 try:
                     await asyncio.wait_for(
-                        self._stop_event.wait(), timeout=self.INACTIVITY_PROMPT_S
+                        self._stop_event.wait(), timeout=interval
                     )
+                    return
                 except asyncio.TimeoutError:
                     await self._inactivity_tick()
 
-        async with asyncio.TaskGroup() as tg:
-            tg.create_task(pump_mic())
-            tg.create_task(pump_stt())
-            tg.create_task(watchdog())
+        tasks = [
+            asyncio.create_task(pump_mic()),
+            asyncio.create_task(pump_stt()),
+            asyncio.create_task(watchdog()),
+        ]
+        stop_task = asyncio.create_task(self._stop_event.wait())
+        try:
+            done, _pending = await asyncio.wait(
+                [*tasks, stop_task], return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in done:
+                if task is stop_task or task.cancelled():
+                    continue
+                exc = task.exception()
+                if exc is not None:
+                    logger.error(
+                        "session_task_failed session_id=%s error=%s",
+                        self.session_id,
+                        type(exc).__name__,
+                    )
+        finally:
+            for task in [*tasks, stop_task]:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, stop_task, return_exceptions=True)
 
-        await self._stt_client.close()
+        await self._close_stt()
         await self._cancel_turn_task()
 
     # ---- state ---------------------------------------------------------
@@ -201,13 +263,14 @@ class VoiceSession:
         metrics = self._current_metrics
         task = self._turn_task
         if task is not None and not task.done():
+            # Mark before cancelling: the done-callback writes the metrics line.
+            if metrics is not None:
+                metrics.interrupted = True
             task.cancel()
             try:
                 await task
             except asyncio.CancelledError:
                 pass
-            if metrics is not None:
-                metrics.interrupted = True
         await self.transport.clear_playback(self.turn_id)
         await self._set_state("listening")
 
@@ -221,7 +284,19 @@ class VoiceSession:
         metrics.t_stt_final = time.perf_counter()
         self._current_metrics = metrics
         task = asyncio.create_task(self._run_turn(turn_id, user_text, metrics))
+        task.add_done_callback(
+            lambda _task, m=metrics: self._write_metrics(m)
+        )
         self._turn_task = task
+
+    def _write_metrics(self, metrics: TurnMetrics) -> None:
+        """Write one line per turn, including turns cancelled before running."""
+        self.metrics_sink.write(metrics)
+        logger.info(
+            "turn_metrics session_id=%s %s",
+            self.session_id,
+            metrics.to_json_line(),
+        )
 
     async def _run_turn(
         self, turn_id: int, user_text: str, metrics: TurnMetrics
@@ -232,11 +307,18 @@ class VoiceSession:
         tts_queue: asyncio.Queue[str | None] = asyncio.Queue()
         tts_task = asyncio.create_task(self._run_tts(turn_id, tts_queue, metrics))
         self._tts_task = tts_task
+        tech_error_text = self.cfg.filler_text("tech_error")
         try:
             async for event in self.brain.respond(
                 self._conversation_state, user_text
             ):
                 if isinstance(event, BrainTextDelta):
+                    if event.text == tech_error_text:
+                        # SPEC §3: LLM fallback speaks the filler PCM, not TTS.
+                        await self._play_pcm(
+                            turn_id, self.fillers.get("tech_error")
+                        )
+                        continue
                     if metrics.t_llm_first_token is None:
                         metrics.t_llm_first_token = time.perf_counter()
                     if metrics.t_first_text_queued is None:
@@ -266,10 +348,7 @@ class VoiceSession:
                             )
                 elif isinstance(event, BrainToolFinished):
                     metrics.t_tool_end = time.perf_counter()
-                    if metrics.t_tool_start is not None:
-                        metrics.tool_ms_total += max(
-                            0.0, metrics.t_tool_end - metrics.t_tool_start
-                        )
+                    metrics.tool_ms_total += max(0.0, event.duration_ms)
                     await self.transport.send_event(
                         ServerTool(
                             name=event.name,
@@ -277,6 +356,7 @@ class VoiceSession:
                         )
                     )
                 elif isinstance(event, BrainTurnComplete):
+                    metrics.fallback_used = event.fallback_used
                     await self.transport.send_event(
                         ServerTranscript(
                             role="assistant",
@@ -296,7 +376,6 @@ class VoiceSession:
                 except asyncio.CancelledError:
                     if asyncio.current_task().cancelling():
                         raise
-            self.metrics_sink.write(metrics)
 
     async def _run_tts(
         self,
@@ -311,10 +390,22 @@ class VoiceSession:
                     return
                 yield item
 
-        async for pcm in self._tts_client.synthesize_stream(text_chunks()):
-            if metrics.t_tts_first_audio is None:
-                metrics.t_tts_first_audio = time.perf_counter()
-            await self.transport.send_audio(pcm, turn_id)
+        try:
+            async for pcm in self._tts_client.synthesize_stream(text_chunks()):
+                if metrics.t_tts_first_audio is None:
+                    metrics.t_tts_first_audio = time.perf_counter()
+                await self.transport.send_audio(pcm, turn_id)
+        except TTSError as exc:
+            logger.error(
+                "tts_error session_id=%s turn_id=%d code=%s",
+                self.session_id,
+                turn_id,
+                _ascii(str(exc)[:120]),
+            )
+            await self._play_pcm(
+                turn_id, self.fillers.get("tech_error")
+            )
+            return
         await self.transport.send_event(ServerAudioEnd(turn_id=turn_id))
 
     # ---- playback -------------------------------------------------------
@@ -329,6 +420,17 @@ class VoiceSession:
             await self.transport.send_event(ServerAudioEnd(turn_id=turn_id))
 
     # ---- lifecycle helpers ----------------------------------------------
+    async def _close_stt(self) -> None:
+        client = self._stt_client
+        if client is None:
+            return
+        try:
+            await client.close()
+        except Exception:  # noqa: BLE001 - closing is best effort
+            logger.warning(
+                "stt_close_failed session_id=%s", self.session_id
+            )
+
     async def _cancel_turn_task(self) -> None:
         task = self._turn_task
         if task is None or task.done():
@@ -340,41 +442,100 @@ class VoiceSession:
         except asyncio.CancelledError:
             pass
 
-    async def _handle_stt_failure(self, event: STTFailure) -> None:
+    async def _reconnect_stt(self) -> bool:
+        old = self._stt_client
+        if old is not None:
+            try:
+                await old.close()
+            except Exception:  # noqa: BLE001 - closing is best effort
+                logger.warning(
+                    "stt_close_failed session_id=%s", self.session_id
+                )
+        try:
+            client = self._stt_factory(self.transport.input_format)
+            await client.connect()
+        except Exception as exc:  # noqa: BLE001 - factory boundary
+            logger.error(
+                "stt_reconnect_failed session_id=%s error=%s",
+                self.session_id,
+                type(exc).__name__,
+            )
+            return False
+        self._stt_client = client
+        return True
+
+    async def _handle_stt_failure(self, event: STTFailure) -> bool:
+        """Reconnect once; return True if the session can continue."""
         self._stt_failures += 1
         if self._stt_failures > 1:
-            await self.transport.send_event(
-                ServerError(
-                    code="stt_unavailable",
-                    message="speech recognition unavailable",
-                    fatal=True,
-                )
+            logger.error(
+                "stt_unavailable session_id=%s code=%s",
+                self.session_id,
+                _ascii(event.code),
             )
-            await self._play_pcm(
-                self.turn_id, self.fillers.get("tech_error")
+            await self._fail_session(
+                "stt_unavailable",
+                "speech recognition unavailable",
+                filler_id="tech_error",
             )
+            return False
+        logger.warning(
+            "stt_reconnect session_id=%s code=%s",
+            self.session_id,
+            _ascii(event.code),
+        )
+        if await self._reconnect_stt():
+            return True
+        # A failed reconnect counts as the second failure.
+        return await self._handle_stt_failure(event)
+
+    async def _fail_session(
+        self, code: str, message: str, filler_id: str | None = None
+    ) -> None:
+        if self._stop_event.is_set():
             return
-        logger.warning("stt_failure_reconnect %s", event.code)
+        logger.warning(
+            "session_end session_id=%s code=%s", self.session_id, code
+        )
+        self._inactivity_prompted = False
+        try:
+            await self.transport.send_event(
+                ServerError(code=code, message=message, fatal=True)
+            )
+            if filler_id is not None:
+                await self._play_pcm(
+                    self.turn_id, self.fillers.get(filler_id)
+                )
+            await self.transport.close(code=1000, reason=code)
+        finally:
+            # Signal the supervisor only after the terminal frames are out.
+            self._stop_event.set()
 
     async def _inactivity_tick(self) -> None:
+        now = time.perf_counter()
+        if (
+            self._session_started_at is not None
+            and self.max_session_s > 0
+            and now - self._session_started_at >= self.max_session_s
+        ):
+            await self._fail_session(
+                "session_timeout", "session time limit reached"
+            )
+            return
         if self._state not in ("idle", "listening"):
             return
-        now = time.perf_counter()
-        if self._idle_since is None or now - self._idle_since < self.INACTIVITY_PROMPT_S:
+        if self._idle_since is None:
+            self._idle_since = now
             return
         if not self._inactivity_prompted:
-            self._inactivity_prompted = True
-            await self._play_pcm(self.turn_id, self.fillers.get("still_there"))
-            self._hangup_at = time.perf_counter() + self.INACTIVITY_HANGUP_S
-            return
-        if time.perf_counter() - self._hangup_at >= self.INACTIVITY_HANGUP_S:
-            self._inactivity_prompted = False
-            self._stop_event.set()
-            await self.transport.send_event(
-                ServerError(
-                    code="session_timeout",
-                    message="caller went silent",
-                    fatal=True,
+            if now - self._idle_since >= self.INACTIVITY_PROMPT_S:
+                self._inactivity_prompted = True
+                self._hangup_at = now + self.INACTIVITY_HANGUP_S
+                await self._play_pcm(
+                    self.turn_id, self.fillers.get("still_there")
                 )
+            return
+        if now >= self._hangup_at:
+            await self._fail_session(
+                "session_timeout", "caller went silent"
             )
-            await self.transport.close(code=1000, reason="session_timeout")

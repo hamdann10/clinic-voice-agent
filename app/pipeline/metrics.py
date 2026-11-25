@@ -29,23 +29,28 @@ class TurnMetrics:
     fallback_used: bool = False
 
     def to_event(self) -> ServerMetrics:
+        # perf_counter deltas are seconds; every published field is milliseconds.
         stt_ms = None
         if self.t_stt_final is not None and self.t_speech_end is not None:
-            stt_ms = self.t_stt_final - self.t_speech_end
+            stt_ms = (self.t_stt_final - self.t_speech_end) * 1000.0
 
         llm_first_token_ms = None
         if self.t_llm_first_token is not None and self.t_stt_final is not None:
-            llm_first_token_ms = self.t_llm_first_token - self.t_stt_final
+            llm_first_token_ms = (
+                self.t_llm_first_token - self.t_stt_final
+            ) * 1000.0
 
         tool_ms = self.tool_ms_total
 
         tts_first_audio_ms = None
         if self.t_tts_first_audio is not None and self.t_first_text_queued is not None:
-            tts_first_audio_ms = self.t_tts_first_audio - self.t_first_text_queued
+            tts_first_audio_ms = (
+                self.t_tts_first_audio - self.t_first_text_queued
+            ) * 1000.0
 
         e2e_ms = None
         if self.t_tts_first_audio is not None and self.t_speech_end is not None:
-            e2e_ms = self.t_tts_first_audio - self.t_speech_end
+            e2e_ms = (self.t_tts_first_audio - self.t_speech_end) * 1000.0
 
         return ServerMetrics(
             turn_id=self.turn_id,

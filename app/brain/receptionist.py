@@ -203,15 +203,25 @@ class ReceptionistBrain:
         turn_msgs: list[dict] = [{"role": "user", "content": user_text}]
         if _count_letters(user_text) >= 2:
             state.failed_understandings = 0
+        # Turn-local nudge: it must not persist in history, otherwise every
+        # later turn would keep telling the model to offer a callback.
+        callback_instruction: dict | None = None
         if state.failed_understandings >= 2 and not state.callback_logged:
-            turn_msgs.append(
-                {"role": "system", "content": CALLBACK_INSTRUCTION}
-            )
+            callback_instruction = {
+                "role": "system",
+                "content": CALLBACK_INSTRUCTION,
+            }
 
         system_msg = {
             "role": "system",
             "content": build_system_prompt(self._cfg, self._clock.now()),
         }
+
+        def llm_messages() -> list[dict]:
+            messages = [system_msg] + state.messages + turn_msgs
+            if callback_instruction is not None:
+                messages.insert(1, callback_instruction)
+            return messages
 
         spoken_parts: list[str] = []
         spoken_text = ""
@@ -227,7 +237,7 @@ class ReceptionistBrain:
                 buffer = ""
                 try:
                     async for chunk in self._llm.stream_chat(
-                        [system_msg] + state.messages + turn_msgs,
+                        llm_messages(),
                         TOOL_SCHEMAS,
                     ):
                         if isinstance(chunk, LLMTextDelta):

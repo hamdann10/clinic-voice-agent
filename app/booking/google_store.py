@@ -432,19 +432,34 @@ class GoogleBookingStore(BookingStore):
             "pending",
             req.session_id,
         ]
-        await self._call(
-            lambda: self._sheets.spreadsheets()
-            .values()
-            .append(
-                spreadsheetId=self._settings.google_sheet_id,
-                range=f"{self._settings.google_sheet_callbacks_tab}!A:F",
-                valueInputOption="RAW",
-                insertDataOption="INSERT_ROWS",
-                body={"values": [row]},
+        try:
+            await self._call(
+                lambda: self._sheets.spreadsheets()
+                .values()
+                .append(
+                    spreadsheetId=self._settings.google_sheet_id,
+                    range=f"{self._settings.google_sheet_callbacks_tab}!A:F",
+                    valueInputOption="RAW",
+                    insertDataOption="INSERT_ROWS",
+                    body={"values": [row]},
+                )
+                .execute(),
+                lock=self._sheets_lock,
             )
-            .execute(),
-            lock=self._sheets_lock,
-        )
+        except StoreUnavailableError as exc:
+            # SPEC §3: a failed callback write must survive for replay.
+            self._append_failed_log(
+                {
+                    "kind": "callback",
+                    "callback_id": callback_id,
+                    "phone": req.phone_number,
+                    "notes": req.notes,
+                    "session_id": req.session_id,
+                    "error": str(exc),
+                    "row": row,
+                }
+            )
+            raise
         return CallbackResult(callback_id=callback_id, logged_at=now)
 
     async def ensure_sheet_headers(self) -> None:

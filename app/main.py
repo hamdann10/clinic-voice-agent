@@ -32,6 +32,8 @@ STATIC_AUDIO_DIR = Path("static") / "audio"
 LOG_FILE = Path("logs/app.log")
 CLINIC_TZ = "Asia/Kolkata"
 
+logger = logging.getLogger(__name__)
+
 
 def _validate_startup(settings: Settings) -> None:
     """Fail fast when the configured store is missing what it needs.
@@ -62,7 +64,7 @@ def _configure_logging(settings: Settings) -> None:
         )
         root.addHandler(stream_handler)
     if not any(isinstance(h, logging.FileHandler) for h in root.handlers):
-        file_handler = logging.FileHandler(LOG_FILE)
+        file_handler = logging.FileHandler(LOG_FILE, encoding="utf-8")
         file_handler.setFormatter(
             logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
         )

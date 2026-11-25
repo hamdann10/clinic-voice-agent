@@ -11,6 +11,7 @@ from app.booking.google_store import GoogleBookingStore
 from app.booking.models import (
     AvailabilityQuery,
     BookingRequest,
+    CallbackRequest,
     SlotUnavailableError,
     StoreUnavailableError,
 )
@@ -194,3 +195,36 @@ async def test_calendar_5xx_retries_then_store_unavailable(
         )
 
     assert execute.call_count == 3
+
+
+async def test_callback_failure_logs_kind_callback(
+    cfg, fixed_clock, tmp_path, monkeypatch
+):
+    async def _no_sleep(_delay):
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", _no_sleep)
+
+    doctor = cfg.resolve_doctor("dr_anil")
+    sheets = _sheets()
+    (
+        sheets.spreadsheets.return_value.values.return_value.append.return_value
+    ).execute.side_effect = [_http_error(503) for _ in range(3)]
+    store = _store(tmp_path, cfg, fixed_clock, _calendar(doctor), sheets)
+
+    with pytest.raises(StoreUnavailableError):
+        await store.log_callback(
+            CallbackRequest(
+                phone_number="9876543210",
+                notes="caller wants staff",
+                session_id="sess123",
+            )
+        )
+
+    log_path = tmp_path / "sheets_failed.jsonl"
+    lines = log_path.read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 1
+    payload = json.loads(lines[0])
+    assert payload["kind"] == "callback"
+    assert payload["phone"] == "+919876543210"
+    assert payload["notes"] == "caller wants staff"

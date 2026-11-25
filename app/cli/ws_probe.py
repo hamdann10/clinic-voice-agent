@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 import time
 import traceback
@@ -34,6 +35,14 @@ BARGE_IN_DELAY_S = 0.8
 CLIENT_VERSION = "0.1.0"
 ORIGIN = "http://127.0.0.1:8000"
 DEFAULT_WS_URL = "ws://127.0.0.1:8000/ws"
+REPORT_FIELDS = (
+    "stt_ms",
+    "llm_first_token_ms",
+    "tool_ms",
+    "tts_first_audio_ms",
+    "e2e_ms",
+)
+REPORT_TURNS = 20
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -41,7 +50,9 @@ def build_parser() -> argparse.ArgumentParser:
         prog="ws_probe",
         description="End-to-end probe of the /ws browser voice pipeline.",
     )
-    parser.add_argument("--wav", required=True, help="16 kHz mono booking WAV")
+    parser.add_argument(
+        "--wav", default=None, help="16 kHz mono booking WAV"
+    )
     parser.add_argument(
         "--barge-in-wav",
         default=None,
@@ -51,6 +62,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--url",
         default=DEFAULT_WS_URL,
         help="browser WebSocket URL (default ws://127.0.0.1:8000/ws)",
+    )
+    parser.add_argument(
+        "--expect-tool",
+        default=None,
+        metavar="NAME",
+        help="fail unless ServerTool(name, status=ok) is received",
+    )
+    parser.add_argument(
+        "--report",
+        action="store_true",
+        help="print p50/p90 latency report from LATENCY_LOG_PATH",
     )
     return parser
 
@@ -88,9 +110,9 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
     barge_triggered = False
     barge_cleared = asyncio.Event()
     greeting_done = asyncio.Event()
-    turn1_done = asyncio.Event()
     send_done = asyncio.Event()
     first_turn1_mono: float | None = None
+    tools_ok: list[str] = []
 
     async def receive_loop(ws) -> None:
         nonlocal assistant_final, metrics_event, barge_clear_turn, barge_frames_ge_2
@@ -117,13 +139,14 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
                     audio_ends.append(turn_id)
                     if turn_id == 0:
                         greeting_done.set()
-                    if turn_id == 1:
-                        turn1_done.set()
                 elif msg_type == "clear":
                     barge_clear_turn = _turn_id(data)
                     barge_cleared.set()
                 elif msg_type == "metrics":
                     metrics_event = data
+                elif msg_type == "tool":
+                    if data.get("status") == "ok":
+                        tools_ok.append(str(data.get("name") or ""))
                 elif msg_type == "error":
                     error_events.append(str(data.get("message") or "unknown"))
             elif isinstance(message, bytes):
@@ -159,11 +182,11 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
             await asyncio.sleep(0.02)
 
     async def probe_normal() -> int:
-        await asyncio.wait_for(turn1_done.wait(), timeout=PROBE_TIMEOUT_S)
-        for _ in range(300):
-            if metrics_event is not None:
-                break
-            await asyncio.sleep(0.01)
+        # The "checking" filler also emits audio_end(1), so audio_end alone is
+        # not proof the answer finished. Wait for the metrics event instead.
+        deadline = time.monotonic() + PROBE_TIMEOUT_S
+        while time.monotonic() < deadline and metrics_event is None:
+            await asyncio.sleep(0.02)
         e2e_ms = (
             float(metrics_event.get("e2e_ms"))
             if metrics_event is not None and metrics_event.get("e2e_ms") is not None
@@ -188,7 +211,11 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
             else:
                 print("PROBE FAIL assertions_failed")
             return 1
-        print(f"PROBE PASS e2e_ms={e2e_ms}")
+        if args.expect_tool and args.expect_tool not in tools_ok:
+            print(f"PROBE FAIL missing_tool={args.expect_tool}")
+            return 1
+        suffix = f" tool={args.expect_tool}" if args.expect_tool else ""
+        print(f"PROBE PASS e2e_ms={e2e_ms}{suffix}")
         return 0
 
     async with websockets.connect(
@@ -241,6 +268,65 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
     return 1
 
 
+def _percentile(values: list[float], pct: float) -> float:
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return ordered[0]
+    position = (len(ordered) - 1) * (pct / 100.0)
+    lower = int(position)
+    upper = min(lower + 1, len(ordered) - 1)
+    fraction = position - lower
+    return ordered[lower] + (ordered[upper] - ordered[lower]) * fraction
+
+
+def _read_latency_rows(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    rows: list[dict] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            data = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data, dict):
+            rows.append(data)
+    return rows[-REPORT_TURNS:]
+
+
+def _latency_log_path() -> Path:
+    raw = os.environ.get("LATENCY_LOG_PATH")
+    if not raw:
+        try:
+            from dotenv import dotenv_values
+
+            raw = dotenv_values(".env").get("LATENCY_LOG_PATH")
+        except Exception:  # noqa: BLE001 - .env is optional
+            raw = None
+    return Path(raw or "logs/latency.jsonl")
+
+
+def _report() -> int:
+    rows = _read_latency_rows(_latency_log_path())
+    for field in REPORT_FIELDS:
+        values = [
+            float(row[field])
+            for row in rows
+            if isinstance(row.get(field), (int, float))
+            and not isinstance(row.get(field), bool)
+        ]
+        if not values:
+            print(f"LATENCY {field} p50=n/a p90=n/a n=0")
+            continue
+        print(
+            f"LATENCY {field} p50={_percentile(values, 50):.1f} "
+            f"p90={_percentile(values, 90):.1f} n={len(values)}"
+        )
+    return 0
+
+
 def _ensure_utf8_stdout() -> None:
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -260,6 +346,11 @@ def _error_payload(exc: Exception) -> dict:
 def main(argv: list[str] | None = None) -> int:
     _ensure_utf8_stdout()
     args = build_parser().parse_args(argv)
+    if args.report:
+        return _report()
+    if not args.wav:
+        print("PROBE FAIL missing_wav")
+        return 1
     try:
         settings = Settings()
         return asyncio.run(_run(args, settings))

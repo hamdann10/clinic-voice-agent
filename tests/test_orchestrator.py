@@ -16,13 +16,15 @@ from app.config import ClinicConfig
 from app.pipeline.metrics import MetricsSink
 from app.pipeline.orchestrator import VoiceSession
 from app.speech.audio_format import BROWSER_INPUT, BROWSER_OUTPUT
-from app.speech.stt_sarvam import STTSpeechStarted, STTFinal
+from app.speech.stt_sarvam import STTFailure, STTSpeechStarted, STTFinal
+from app.speech.tts_sarvam import TTSError
 from app.transport.base import AudioTransport
 from app.transport.protocol import (
     ClientStop,
     ServerAudioEnd,
     ServerAudioStart,
     ServerClear,
+    ServerError,
     ServerState,
     ServerTranscript,
 )
@@ -136,6 +138,17 @@ class FakeTTS:
         self.aclose_called = True
 
 
+class FailingTTS(FakeTTS):
+    """Yields one chunk, then fails like a real mid-stream Sarvam error."""
+
+    def synthesize_stream(self, text_chunks):
+        async def agen():
+            yield bytes([0x41]) * self.CHUNK_BYTES
+            raise TTSError("first_audio_timeout")
+
+        return agen()
+
+
 class FakeFillerBank:
     def __init__(self, clips: dict) -> None:
         self._clips = dict(clips)
@@ -180,10 +193,28 @@ def build_session(
     metrics,
     cfg: ClinicConfig,
 ) -> VoiceSession:
+    return build_session_with(
+        transport,
+        lambda fmt: stt,
+        lambda fmt: tts,
+        brain,
+        metrics,
+        cfg,
+    )
+
+
+def build_session_with(
+    transport: FakeTransport,
+    stt_factory,
+    tts_factory,
+    brain: ScriptedBrain,
+    metrics,
+    cfg: ClinicConfig,
+) -> VoiceSession:
     return VoiceSession(
         transport=transport,
-        stt_factory=lambda fmt: stt,
-        tts_factory=lambda fmt: tts,
+        stt_factory=stt_factory,
+        tts_factory=tts_factory,
         brain=brain,
         fillers=FakeFillerBank(
             {
@@ -429,3 +460,198 @@ async def test_client_stop_ends_session(tmp_path, cfg):
     transport.incoming_queue.put_nowait(ClientStop(type="stop"))
     await asyncio.wait_for(run_task, timeout=1.0)
     assert stt.close_called
+
+
+async def test_stt_fatal_reconnects_once_and_continues(tmp_path, cfg):
+    transport = FakeTransport()
+    first = FakeSTT(
+        [STTFailure(code="socket_drop", message="drop", fatal=True)]
+    )
+    second = FakeSTT(
+        [STTFinal(utterance_idx=0, text="??????? appointment ????")]
+    )
+    tts = FakeTTS(["???"])
+    brain = ScriptedBrain(
+        [
+            [
+                BrainTextDelta(text="???"),
+                BrainTurnComplete(
+                    spoken_text="???", llm_first_token_ms=0.05, fallback_used=False
+                ),
+            ]
+        ]
+    )
+    metrics = MetricsSink(tmp_path / "metrics.jsonl")
+    factory_calls = []
+
+    def stt_factory(fmt):
+        factory_calls.append(fmt)
+        return first if len(factory_calls) == 1 else second
+
+    session = build_session_with(
+        transport, stt_factory, lambda fmt: tts, brain, metrics, cfg
+    )
+    run_task = asyncio.create_task(session.run())
+
+    ok = await wait_until(
+        lambda: any(
+            isinstance(e, ServerTranscript)
+            and e.final
+            and e.role == "assistant"
+            and e.turn_id == 1
+            for e in transport.sent_events
+        )
+    )
+    assert ok
+    assert len(factory_calls) == 2
+    assert first.close_called
+
+    transport.incoming_queue.put_nowait(ClientStop(type="stop"))
+    await asyncio.wait_for(run_task, timeout=2.0)
+
+
+async def test_stt_fatal_twice_sends_error_and_closes(tmp_path, cfg):
+    transport = FakeTransport()
+    first = FakeSTT(
+        [STTFailure(code="socket_drop", message="drop", fatal=True)]
+    )
+    second = FakeSTT(
+        [STTFailure(code="socket_drop", message="drop again", fatal=True)]
+    )
+    tts = FakeTTS()
+    brain = ScriptedBrain([])
+    metrics = MetricsSink(tmp_path / "metrics.jsonl")
+    factory_calls = []
+
+    def stt_factory(fmt):
+        factory_calls.append(fmt)
+        return first if len(factory_calls) == 1 else second
+
+    session = build_session_with(
+        transport, stt_factory, lambda fmt: tts, brain, metrics, cfg
+    )
+    run_task = asyncio.create_task(session.run())
+
+    ok = await wait_until(
+        lambda: any(
+            isinstance(e, ServerError) and e.code == "stt_unavailable"
+            for e in transport.sent_events
+        )
+    )
+    assert ok
+    assert len(factory_calls) == 2
+    assert transport.closed
+    assert any(frame[1][0] == 0x05 for frame in transport.sent_frames)
+
+    await asyncio.wait_for(run_task, timeout=2.0)
+
+
+async def test_tts_error_mid_turn_plays_filler_and_keeps_session(
+    tmp_path, cfg
+):
+    transport = FakeTransport()
+    stt = FakeSTT([STTFinal(utterance_idx=0, text="??????? appointment ????")])
+    tts = FailingTTS()
+    brain = ScriptedBrain(
+        [
+            [
+                BrainTextDelta(text="???"),
+                BrainTurnComplete(
+                    spoken_text="???", llm_first_token_ms=0.05, fallback_used=False
+                ),
+            ]
+        ]
+    )
+    metrics = MetricsSink(tmp_path / "metrics.jsonl")
+    session = build_session(transport, stt, tts, brain, metrics, cfg)
+    run_task = asyncio.create_task(session.run())
+
+    ok = await wait_until(
+        lambda: any(
+            frame[0] == 1 and frame[1][0] == 0x05
+            for frame in transport.sent_frames
+        )
+    )
+    assert ok
+    assert not run_task.done()
+    assert not transport.closed
+    assert not any(isinstance(e, ServerError) for e in transport.sent_events)
+
+    transport.incoming_queue.put_nowait(ClientStop(type="stop"))
+    await asyncio.wait_for(run_task, timeout=2.0)
+
+
+async def test_inactivity_prompts_then_hangs_up(tmp_path, cfg, monkeypatch):
+    monkeypatch.setattr(VoiceSession, "INACTIVITY_PROMPT_S", 0.2)
+    monkeypatch.setattr(VoiceSession, "INACTIVITY_HANGUP_S", 0.4)
+
+    transport = FakeTransport()
+    stt = FakeSTT()
+    tts = FakeTTS()
+    brain = ScriptedBrain([])
+    metrics = MetricsSink(tmp_path / "metrics.jsonl")
+    session = build_session(transport, stt, tts, brain, metrics, cfg)
+    run_task = asyncio.create_task(session.run())
+
+    prompted = await wait_until(
+        lambda: any(frame[1][0] == 0x04 for frame in transport.sent_frames),
+        timeout=2.5,
+    )
+    assert prompted
+
+    toasted = await wait_until(
+        lambda: any(
+            isinstance(e, ServerError) and e.code == "session_timeout"
+            for e in transport.sent_events
+        ),
+        timeout=2.5,
+    )
+    assert toasted
+    assert transport.closed
+
+    await asyncio.wait_for(run_task, timeout=2.0)
+
+
+async def test_metrics_line_written_for_interrupted_turn(tmp_path, cfg):
+    transport = FakeTransport()
+    stt = FakeSTT(
+        [
+            STTFinal(utterance_idx=0, text="????????"),
+            STTSpeechStarted(utterance_idx=1),
+        ]
+    )
+    tts = FakeTTS(["????????", "???"])
+    brain = ScriptedBrain(
+        [
+            [
+                BrainTextDelta(text="????????"),
+                BrainTurnComplete(
+                    spoken_text="????????",
+                    llm_first_token_ms=0.05,
+                    fallback_used=False,
+                ),
+            ]
+        ]
+    )
+    metrics_path = tmp_path / "metrics.jsonl"
+    metrics = MetricsSink(metrics_path)
+    session = build_session(transport, stt, tts, brain, metrics, cfg)
+    run_task = asyncio.create_task(session.run())
+
+    ok = await wait_until(
+        lambda: any(
+            isinstance(e, ServerClear) and e.turn_id == 1
+            for e in transport.sent_events
+        )
+    )
+    assert ok
+
+    transport.incoming_queue.put_nowait(ClientStop(type="stop"))
+    await asyncio.wait_for(run_task, timeout=2.0)
+
+    lines = metrics_path.read_text(encoding="utf-8").strip().splitlines()
+    assert lines
+    turns = [json.loads(line) for line in lines]
+    assert any(
+        turn["turn_id"] == 1 and turn["interrupted"] is True for turn in turns
+    )
