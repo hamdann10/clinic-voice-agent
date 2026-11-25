@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Clinic Voice Agent</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='7' fill='%232563eb'/%3E%3C/svg%3E"
+    />
+    <style>
+      :root {
+        color-scheme: light;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        padding: 24px;
+        font-family: "Noto Sans Malayalam", "Nirmala UI", sans-serif;
+        font-size: 16px;
+        line-height: 1.5;
+        color: #111827;
+        background: #f8fafc;
+      }
+
+      main {
+        max-width: 720px;
+        margin: 0 auto;
+        padding: 24px;
+        background: #ffffff;
+        border: 1px solid #e2e8f0;
+        border-radius: 12px;
+      }
+
+      h1 {
+        margin: 0 0 16px;
+        font-size: 20px;
+        font-weight: 600;
+      }
+
+      #status {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        margin: 0 0 16px;
+        padding: 6px 12px;
+        font-weight: 600;
+        background: #f1f5f9;
+        border-radius: 999px;
+      }
+
+      #status .dot {
+        width: 10px;
+        height: 10px;
+        border-radius: 50%;
+        background: #94a3b8;
+      }
+
+      #status[data-state="listening"] .dot {
+        background: #22c55e;
+      }
+
+      #status[data-state="thinking"] .dot {
+        background: #f59e0b;
+      }
+
+      #status[data-state="speaking"] .dot {
+        background: #2563eb;
+      }
+
+      #status[data-state="error"] .dot {
+        background: #dc2626;
+      }
+
+      .controls {
+        display: flex;
+        gap: 12px;
+        margin-bottom: 16px;
+      }
+
+      button {
+        font: inherit;
+        padding: 8px 20px;
+        border: 1px solid #cbd5e1;
+        border-radius: 8px;
+        background: #ffffff;
+        cursor: pointer;
+      }
+
+      button:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+
+      #start-btn:not(:disabled) {
+        border-color: #2563eb;
+        background: #2563eb;
+        color: #ffffff;
+      }
+
+      #transcript {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        min-height: 120px;
+        max-height: 320px;
+        margin: 0 0 16px;
+        padding: 12px;
+        overflow-y: auto;
+        list-style: none;
+        background: #f8fafc;
+        border: 1px solid #e2e8f0;
+        border-radius: 8px;
+      }
+
+      #transcript li {
+        max-width: 85%;
+        padding: 8px 12px;
+        border-radius: 10px;
+      }
+
+      #transcript li.user {
+        align-self: flex-end;
+        background: #dbeafe;
+      }
+
+      #transcript li.assistant {
+        align-self: flex-start;
+        background: #f1f5f9;
+      }
+
+      #transcript li[data-final="false"] {
+        opacity: 0.6;
+      }
+
+      #metrics {
+        min-height: 1.5em;
+        margin: 0;
+        font-size: 13px;
+        color: #475569;
+      }
+
+      #error {
+        margin: 12px 0 0;
+        padding: 8px 12px;
+        color: #b91c1c;
+        background: #fef2f2;
+        border: 1px solid #fecaca;
+        border-radius: 8px;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Clinic Voice Agent</h1>
+
+      <p id="status" data-state="idle">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="label">Idle</span>
+      </p>
+
+      <div class="controls">
+        <button id="start-btn" type="button">Start</button>
+        <button id="stop-btn" type="button" disabled>Stop</button>
+      </div>
+
+      <ol id="transcript" aria-live="polite"></ol>
+
+      <p id="metrics"></p>
+      <p id="error" role="alert" hidden></p>
+    </main>
+
+    <script src="app.js" defer></script>
+  </body>
+</html>
