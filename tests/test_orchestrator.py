@@ -444,6 +444,32 @@ async def test_empty_final_is_not_a_turn(tmp_path, cfg):
     assert session._state == "listening"
 
 
+async def test_single_char_final_is_not_a_turn(tmp_path, cfg):
+    transport = FakeTransport()
+    stt = FakeSTT([STTFinal(utterance_idx=0, text="?")])
+    tts = FakeTTS()
+    brain = ScriptedBrain([])
+    metrics = MetricsSink(tmp_path / "metrics.jsonl")
+    session = build_session(transport, stt, tts, brain, metrics, cfg)
+
+    run_task = asyncio.create_task(session.run())
+    ok = await wait_until(
+        lambda: bool(brain.states) and brain.states[-1].failed_understandings == 1
+    )
+    assert ok
+
+    transport.incoming_queue.put_nowait(ClientStop(type="stop"))
+    await asyncio.wait_for(run_task, timeout=1.0)
+
+    assistant_finals = [
+        e
+        for e in transport.sent_events
+        if isinstance(e, ServerTranscript) and e.final and e.role == "assistant"
+    ]
+    assert assistant_finals == []
+    assert session._state == "listening"
+
+
 async def test_client_stop_ends_session(tmp_path, cfg):
     transport = FakeTransport()
     stt = FakeSTT()

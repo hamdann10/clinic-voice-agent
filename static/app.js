@@ -6,7 +6,7 @@
   const VERSION = "0.1.0";
   const CAPTURE_RATE = 16000;
   const PLAYBACK_RATE = 24000;
-  const DUCK_RMS = 0.04;
+  const DUCK_RMS = 0.07;
   const DUCK_BATCHES = 3;
   const DUCK_GAIN = 0.2;
   const DUCK_RESTORE_MS = 800;

@@ -23,7 +23,8 @@ def test_tts_config_message_matches_spec(cfg):
         "data": {
             "language_code": "ml-IN",
             "speaker": "pooja",
-            "pace": 1.0,
+            "pace": 1.05,
+            "temperature": 0.8,
             "speech_sample_rate": "24000",
             "output_audio_codec": "linear16",
             "enable_preprocessing": True,

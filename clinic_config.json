@@ -53,7 +53,7 @@
     "stt_vad_threshold": 0.3,
     "tts_model": "bulbul:v3",
     "tts_speaker": "pooja",
-    "tts_pace": 1.0,
+    "tts_pace": 1.05,
     "tts_enable_preprocessing": true
   },
   "greeting_ml": "നമസ്കാരം, ശ്രീ ക്ലിനിക്കിലേക്ക് സ്വാഗതം. ഞാൻ മീര. എങ്ങനെ സഹായിക്കണം?",

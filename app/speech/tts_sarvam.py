@@ -28,6 +28,7 @@ TTS_REST_URL = "https://api.sarvam.ai/text-to-speech"
 MAX_TEXT_CHARS = 2500
 FIRST_AUDIO_TIMEOUT_S = 8.0
 KEEPALIVE_INTERVAL_S = 30.0
+TTS_TEMPERATURE = 0.8
 
 
 class TTSError(Exception):
@@ -55,6 +56,7 @@ def build_tts_config_message(cfg: ClinicConfig, fmt: AudioFormat) -> dict:
             "language_code": cfg.speech.language_code,
             "speaker": cfg.speech.tts_speaker,
             "pace": cfg.speech.tts_pace,
+            "temperature": TTS_TEMPERATURE,
             "speech_sample_rate": str(fmt.sample_rate),
             "output_audio_codec": fmt.encoding,
             "enable_preprocessing": cfg.speech.tts_enable_preprocessing,
@@ -281,6 +283,7 @@ async def synthesize_rest_wav(
         "speaker": cfg.speech.tts_speaker,
         "model": cfg.speech.tts_model,
         "pace": cfg.speech.tts_pace,
+        "temperature": TTS_TEMPERATURE,
         "speech_sample_rate": sample_rate,
         "enable_preprocessing": cfg.speech.tts_enable_preprocessing,
     }

@@ -84,6 +84,7 @@ class GroqLLMClient:
             "messages": messages,
             "stream": True,
             "temperature": self._settings.groq_temperature,
+            "frequency_penalty": 0.4,
             "max_completion_tokens": self.MAX_COMPLETION_TOKENS,
             "extra_body": {
                 "reasoning_effort": self._settings.groq_reasoning_effort

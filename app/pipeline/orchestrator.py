@@ -181,7 +181,7 @@ class VoiceSession:
                             # The caller stopped talking; the turn itself starts at STTFinal.
                             self._speech_end_at = time.perf_counter()
                         elif isinstance(event, STTFinal):
-                            if event.text.strip():
+                            if len(event.text.strip()) >= 2:
                                 await self.transport.send_event(
                                     ServerTranscript(
                                         role="user",
