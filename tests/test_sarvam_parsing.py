@@ -22,9 +22,10 @@ def test_tts_config_message_matches_spec(cfg):
         "type": "config",
         "data": {
             "language_code": "ml-IN",
-            "speaker": "pooja",
-            "pace": 1.05,
-            "temperature": 0.8,
+            "speaker": "priya",
+            "pace": 1.02,
+            "temperature": 0.65,
+            "pitch": -0.05,
             "speech_sample_rate": "24000",
             "output_audio_codec": "linear16",
             "enable_preprocessing": True,
@@ -41,12 +42,12 @@ def test_tts_config_sample_rate_is_a_string(cfg):
     assert isinstance(data["speech_sample_rate"], str)
 
 
-def test_tts_config_uses_format_codec_and_rate(cfg):
+def test_tts_config_uses_format_codec_and_fixed_rate(cfg):
     fmt = AudioFormat(encoding="mulaw", sample_rate=8000)
     data = build_tts_config_message(cfg, fmt)["data"]
 
     assert data["output_audio_codec"] == "mulaw"
-    assert data["speech_sample_rate"] == "8000"
+    assert data["speech_sample_rate"] == "24000"
 
 
 def test_tts_audio_message_decodes_base64():

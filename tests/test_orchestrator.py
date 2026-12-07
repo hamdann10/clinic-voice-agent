@@ -14,7 +14,7 @@ from app.brain.receptionist import (
 )
 from app.config import ClinicConfig
 from app.pipeline.metrics import MetricsSink
-from app.pipeline.orchestrator import VoiceSession
+from app.pipeline.orchestrator import VoiceSession, _drain_sentences
 from app.speech.audio_format import BROWSER_INPUT, BROWSER_OUTPUT
 from app.speech.stt_sarvam import STTFailure, STTSpeechStarted, STTFinal
 from app.speech.tts_sarvam import TTSError
@@ -230,6 +230,15 @@ def build_session_with(
         session_id="sess_test",
         max_session_s=900,
     )
+
+
+def test_sentence_buffer_waits_for_terminal_punctuation():
+    assert _drain_sentences("waiting waiting") == ([], "waiting waiting")
+    assert _drain_sentences("waiting waiting.") == (
+        ["waiting waiting."],
+        "",
+    )
+    assert _drain_sentences("first? second!") == (["first?", "second!"], "")
 
 
 async def test_greeting_plays_as_turn_0(tmp_path, cfg):

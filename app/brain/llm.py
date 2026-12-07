@@ -1,25 +1,30 @@
-"""Groq chat-completions client with streaming tool-call assembly.
+"""Sarvam primary chat client with a Groq fallback.
 
-The client exposes a small, transport-agnostic ``LLMClient`` protocol so the
-receptionist brain can be tested with a scripted double. ``GroqLLMClient``
-implements the retry/fallback policy from the spec:
+``GroqLLMClient`` keeps its historical name and ``GroqLLMClient(settings)``
+constructor so existing call sites keep working, but the primary provider is
+now Sarvam's OpenAI-compatible endpoint (``sarvam-105b-conversations``). Groq
+(``openai/gpt-oss-120b``) is used automatically when the primary provider
+returns 429, times out, or hits a transient connection/5xx error.
 
-* 429 -> wait ``min(retry-after, 2.0)`` s, retry once on the primary model,
-  then try the fallback model once, then raise ``LLMRateLimited``.
-* timeout -> try the fallback model once, then raise ``LLMTimeout``.
-* retries are only allowed before any chunk has been yielded.
+The Groq SDK hardcodes ``/openai/v1/chat/completions``; a small httpx request
+hook rewrites that path to Sarvam's ``/v1/chat/completions`` so the same SDK
+can drive both providers. Retries are only allowed before any chunk has been
+yielded.
 """
 
 from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Protocol
+from typing import Any, AsyncIterator, Literal, Protocol
 
+import httpx
 from groq import (
+    APIConnectionError,
     APITimeoutError,
     AsyncGroq,
     GroqError,
+    InternalServerError,
     RateLimitError,
 )
 
@@ -62,37 +67,92 @@ class LLMClient(Protocol):
         ...
 
 
+_SARVAM_HTTP_CLIENT: httpx.AsyncClient | None = None
+
+
+async def _rewrite_sarvam_chat_url(request: httpx.Request) -> None:
+    """Point the Groq SDK's hardcoded OpenAI path at Sarvam's v1 path."""
+    if request.url.path.endswith("/openai/v1/chat/completions"):
+        request.url = request.url.copy_with(path="/v1/chat/completions")
+
+
+def _sarvam_http_client(timeout: float) -> httpx.AsyncClient:
+    """Return one process-wide client carrying the Sarvam URL rewrite hook."""
+    global _SARVAM_HTTP_CLIENT
+    if _SARVAM_HTTP_CLIENT is None or _SARVAM_HTTP_CLIENT.is_closed:
+        _SARVAM_HTTP_CLIENT = httpx.AsyncClient(
+            timeout=timeout,
+            event_hooks={"request": [_rewrite_sarvam_chat_url]},
+        )
+    return _SARVAM_HTTP_CLIENT
+
+
+@dataclass(frozen=True)
+class _Provider:
+    name: Literal["sarvam", "groq"]
+    client: AsyncGroq
+    model: str
+
+
 class GroqLLMClient:
     MAX_COMPLETION_TOKENS = 300
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
-        self._primary = settings.groq_model
-        self._fallback = settings.groq_fallback_model
-        self._client = AsyncGroq(
-            api_key=settings.groq_api_key.get_secret_value(),
-            timeout=settings.groq_timeout_s,
-            max_retries=0,
+        sarvam_key = settings.sarvam_api_key.get_secret_value()
+        self._primary = _Provider(
+            name="sarvam",
+            client=AsyncGroq(
+                api_key=sarvam_key,
+                base_url=settings.sarvam_base_url,
+                default_headers={"api-subscription-key": sarvam_key},
+                timeout=settings.sarvam_timeout_s,
+                max_retries=0,
+                http_client=_sarvam_http_client(settings.sarvam_timeout_s),
+            ),
+            model=settings.sarvam_model,
+        )
+        self._fallback = _Provider(
+            name="groq",
+            client=AsyncGroq(
+                api_key=settings.groq_api_key.get_secret_value(),
+                timeout=settings.groq_timeout_s,
+                max_retries=0,
+            ),
+            model=settings.groq_model,
         )
 
     def _build_kwargs(
         self,
+        provider: _Provider,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
     ) -> dict[str, Any]:
         kwargs: dict[str, Any] = {
             "messages": messages,
             "stream": True,
-            "temperature": self._settings.groq_temperature,
+            "temperature": (
+                self._settings.sarvam_temperature
+                if provider.name == "sarvam"
+                else self._settings.groq_temperature
+            ),
             "frequency_penalty": 0.4,
-            "max_completion_tokens": self.MAX_COMPLETION_TOKENS,
             "extra_body": {
-                "reasoning_effort": self._settings.groq_reasoning_effort
+                "reasoning_effort": (
+                    self._settings.sarvam_reasoning_effort
+                    if provider.name == "sarvam"
+                    else self._settings.groq_reasoning_effort
+                )
             },
         }
+        if provider.name == "sarvam":
+            kwargs["max_tokens"] = self.MAX_COMPLETION_TOKENS
+        else:
+            kwargs["max_completion_tokens"] = self.MAX_COMPLETION_TOKENS
         if tools:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = "auto"
+            # The brain handles one tool call per turn.
             kwargs["parallel_tool_calls"] = False
         return kwargs
 
@@ -112,17 +172,17 @@ class GroqLLMClient:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
     ) -> AsyncIterator[LLMChunk]:
-        kwargs = self._build_kwargs(messages, tools)
         yielded = False
         attempt = 0  # 0 = primary, 1 = primary retry, 2 = fallback
 
         while True:
-            model = self._fallback if attempt == 2 else self._primary
+            provider = self._fallback if attempt == 2 else self._primary
+            kwargs = self._build_kwargs(provider, messages, tools)
             # Tool-call fragments are assembled per attempt; a retry starts clean.
             accumulator: dict[int, dict[str, str]] = {}
             try:
-                stream = await self._client.chat.completions.create(
-                    model=model, **kwargs
+                stream = await provider.client.chat.completions.create(
+                    model=provider.model, **kwargs
                 )
                 async for chunk in stream:
                     choice = chunk.choices[0] if chunk.choices else None
@@ -186,6 +246,14 @@ class GroqLLMClient:
                     attempt = 2
                     continue
                 raise LLMTimeout(str(exc)) from exc
+
+            except (APIConnectionError, InternalServerError) as exc:
+                if yielded:
+                    raise LLMError(str(exc)) from exc
+                if attempt < 2:
+                    attempt = 2
+                    continue
+                raise LLMError(str(exc)) from exc
 
             except GroqError as exc:
                 raise LLMError(str(exc)) from exc

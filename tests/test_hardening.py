@@ -1,4 +1,4 @@
-"""Milestone 5 hardening tests: Groq fallback policy and brain fallbacks."""
+"""Milestone 5 hardening tests: Sarvam primary / Groq fallback and brain fallbacks."""
 
 import json
 from types import SimpleNamespace
@@ -88,9 +88,9 @@ async def test_primary_429_twice_then_fallback_model(settings_memory):
 
     models = [call.kwargs["model"] for call in create.call_args_list]
     assert models == [
+        settings_memory.sarvam_model,
+        settings_memory.sarvam_model,
         settings_memory.groq_model,
-        settings_memory.groq_model,
-        settings_memory.groq_fallback_model,
     ]
     assert [chunk.text for chunk in chunks] == ["ശരി"]
 
@@ -107,7 +107,7 @@ async def test_rate_limited_everywhere_raises(settings_memory):
 
     assert create.call_count == 3
     models = [call.kwargs["model"] for call in create.call_args_list]
-    assert models[-1] == settings_memory.groq_fallback_model
+    assert models[-1] == settings_memory.groq_model
 
 
 async def test_timeout_falls_back_to_fallback_model(settings_memory):
@@ -122,7 +122,7 @@ async def test_timeout_falls_back_to_fallback_model(settings_memory):
     assert create.call_count == 2
     assert (
         create.call_args_list[1].kwargs["model"]
-        == settings_memory.groq_fallback_model
+        == settings_memory.groq_model
     )
     assert [chunk.text for chunk in chunks] == ["ഹലോ"]
 

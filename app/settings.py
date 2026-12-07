@@ -12,6 +12,11 @@ class Settings(BaseSettings):
     )
 
     sarvam_api_key: SecretStr
+    sarvam_base_url: str = "https://api.sarvam.ai/v1"
+    sarvam_model: str = "sarvam-105b-conversations"
+    sarvam_temperature: float = Field(0.3, ge=0.0, le=1.0)
+    sarvam_reasoning_effort: Literal["low", "medium", "high"] = "low"
+    sarvam_timeout_s: float = 10.0
     groq_api_key: SecretStr
     groq_model: str = "openai/gpt-oss-120b"
     groq_fallback_model: str = "openai/gpt-oss-20b"

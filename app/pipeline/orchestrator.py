@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from typing import AsyncIterator, Callable
 
@@ -49,11 +50,26 @@ STTFactory = Callable[[AudioFormat], STTClient]
 TTSFactory = Callable[[AudioFormat], TTSClient]
 
 TURN_FRAME_MS = 100
+_SENTENCE_BOUNDARY_RE = re.compile(r"(?<=[.!?])(?:\s+|$)")
 
 
 def _ascii(value: object) -> str:
     """Keep every log payload encodable on a Windows cp1252 console."""
     return str(value).encode("ascii", "backslashreplace").decode("ascii")
+
+
+def _drain_sentences(buffer: str) -> tuple[list[str], str]:
+    """Split complete sentences off ``buffer``; return (sentences, remainder)."""
+    sentences: list[str] = []
+    while True:
+        match = _SENTENCE_BOUNDARY_RE.search(buffer)
+        if match is None:
+            break
+        sentence = buffer[: match.start()].strip()
+        buffer = buffer[match.end() :]
+        if sentence:
+            sentences.append(sentence)
+    return sentences, buffer
 
 
 class VoiceSession:
@@ -308,6 +324,24 @@ class VoiceSession:
         tts_task = asyncio.create_task(self._run_tts(turn_id, tts_queue, metrics))
         self._tts_task = tts_task
         tech_error_text = self.cfg.filler_text("tech_error")
+        tts_buffer = ""
+
+        async def queue_text(text: str, *, flush: bool = False) -> None:
+            nonlocal tts_buffer
+            tts_buffer += text
+            sentences, tts_buffer = _drain_sentences(tts_buffer)
+            if flush and tts_buffer.strip():
+                sentences.append(tts_buffer.strip())
+                tts_buffer = ""
+            for sentence in sentences:
+                if metrics.t_first_text_queued is None:
+                    metrics.t_first_text_queued = time.perf_counter()
+                    await self.transport.send_event(
+                        ServerAudioStart(turn_id=turn_id)
+                    )
+                    await self._set_state("speaking")
+                await tts_queue.put(sentence)
+
         try:
             async for event in self.brain.respond(
                 self._conversation_state, user_text
@@ -321,14 +355,10 @@ class VoiceSession:
                         continue
                     if metrics.t_llm_first_token is None:
                         metrics.t_llm_first_token = time.perf_counter()
-                    if metrics.t_first_text_queued is None:
-                        metrics.t_first_text_queued = time.perf_counter()
-                        await self.transport.send_event(
-                            ServerAudioStart(turn_id=turn_id)
-                        )
-                        await self._set_state("speaking")
-                    await tts_queue.put(event.text)
+                    await queue_text(event.text)
                 elif isinstance(event, BrainToolStarted):
+                    # Speak any pending fragment before the hold filler.
+                    await queue_text("", flush=True)
                     metrics.t_tool_start = time.perf_counter()
                     metrics.tools.append(event.name)
                     await self.transport.send_event(
@@ -356,6 +386,7 @@ class VoiceSession:
                         )
                     )
                 elif isinstance(event, BrainTurnComplete):
+                    await queue_text("", flush=True)
                     metrics.fallback_used = event.fallback_used
                     await self.transport.send_event(
                         ServerTranscript(

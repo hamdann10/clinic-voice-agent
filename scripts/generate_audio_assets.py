@@ -20,10 +20,14 @@ from pathlib import Path
 from app.config import ConfigError, load_clinic_config
 from app.settings import Settings
 from app.speech.audio_format import AudioFormat, strip_wav_header, write_wav_pcm
-from app.speech.tts_sarvam import TTSError, synthesize_rest_wav
+from app.speech.tts_sarvam import (
+    TTSError,
+    TTS_SAMPLE_RATE,
+    synthesize_rest_wav,
+)
 
 FILLER_AUDIO_DIR = Path("static/audio")
-FILLER_SAMPLE_RATE = 24000
+FILLER_SAMPLE_RATE = TTS_SAMPLE_RATE
 
 FIXTURES: tuple[tuple[Path, str, int], ...] = (
     (

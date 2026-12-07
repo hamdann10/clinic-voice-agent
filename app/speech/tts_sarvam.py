@@ -28,7 +28,9 @@ TTS_REST_URL = "https://api.sarvam.ai/text-to-speech"
 MAX_TEXT_CHARS = 2500
 FIRST_AUDIO_TIMEOUT_S = 8.0
 KEEPALIVE_INTERVAL_S = 30.0
-TTS_TEMPERATURE = 0.8
+TTS_SAMPLE_RATE = 24000
+TTS_TEMPERATURE = 0.65
+TTS_PITCH = -0.05
 
 
 class TTSError(Exception):
@@ -48,18 +50,31 @@ class TTSClient(Protocol):
         ...
 
 
+def _resolve_speaker(model: str, configured: str) -> str:
+    """Pick the voice that matches the configured Sarvam TTS model."""
+    if model == "bulbul:v4-flash":
+        return "simran_en_customer"
+    if model == "bulbul:v3":
+        return "priya"
+    return configured
+
+
 def build_tts_config_message(cfg: ClinicConfig, fmt: AudioFormat) -> dict:
     """Build the mandatory first message sent after the WebSocket opens."""
     return {
         "type": "config",
         "data": {
             "language_code": cfg.speech.language_code,
-            "speaker": cfg.speech.tts_speaker,
+            "speaker": _resolve_speaker(
+                cfg.speech.tts_model, cfg.speech.tts_speaker
+            ),
             "pace": cfg.speech.tts_pace,
             "temperature": TTS_TEMPERATURE,
-            "speech_sample_rate": str(fmt.sample_rate),
+            "pitch": TTS_PITCH,
+            # v1 output is fixed at 24 kHz to match the browser player.
+            "speech_sample_rate": str(TTS_SAMPLE_RATE),
             "output_audio_codec": fmt.encoding,
-            "enable_preprocessing": cfg.speech.tts_enable_preprocessing,
+            "enable_preprocessing": True,
             "min_buffer_size": 30,
             "max_chunk_length": 150,
         },
@@ -274,18 +289,24 @@ class SarvamTTSClient:
 
 
 async def synthesize_rest_wav(
-    api_key: str, text: str, cfg: ClinicConfig, sample_rate: int
+    api_key: str,
+    text: str,
+    cfg: ClinicConfig,
+    sample_rate: int = TTS_SAMPLE_RATE,
 ) -> bytes:
     """Synthesize one short text through the REST API; returns WAV bytes."""
     payload = {
         "text": text,
         "target_language_code": cfg.speech.language_code,
-        "speaker": cfg.speech.tts_speaker,
+        "speaker": _resolve_speaker(
+            cfg.speech.tts_model, cfg.speech.tts_speaker
+        ),
         "model": cfg.speech.tts_model,
         "pace": cfg.speech.tts_pace,
         "temperature": TTS_TEMPERATURE,
+        "pitch": TTS_PITCH,
         "speech_sample_rate": sample_rate,
-        "enable_preprocessing": cfg.speech.tts_enable_preprocessing,
+        "enable_preprocessing": True,
     }
     try:
         async with httpx.AsyncClient(timeout=20.0) as client:
