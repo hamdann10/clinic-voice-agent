@@ -6,12 +6,16 @@ from typing import AsyncIterator
 import pytest
 
 from app.brain.receptionist import (
+    BrainHangupRequested,
     BrainTextDelta,
     BrainToolFinished,
     BrainToolStarted,
     BrainTurnComplete,
     ConversationState,
+    ReceptionistBrain,
 )
+from app.brain.tools import ToolExecutor
+from app.brain.llm import LLMTextDelta, LLMToolCall, ScriptedLLMClient
 from app.config import ClinicConfig
 from app.pipeline.metrics import MetricsSink
 from app.pipeline.orchestrator import VoiceSession, _drain_sentences
@@ -20,11 +24,13 @@ from app.speech.stt_sarvam import STTFailure, STTSpeechStarted, STTFinal
 from app.speech.tts_sarvam import TTSError
 from app.transport.base import AudioTransport
 from app.transport.protocol import (
+    ClientPlaybackDone,
     ClientStop,
     ServerAudioEnd,
     ServerAudioStart,
     ServerClear,
     ServerError,
+    ServerHangup,
     ServerState,
     ServerTranscript,
 )
@@ -44,6 +50,9 @@ class FakeTransport(AudioTransport):
         self.sent_frames: list[tuple[int, bytes]] = []
         self.accepted = False
         self.closed = False
+        self.close_code: int | None = None
+        self.close_reason = ""
+        self.caller_phone: str | None = "+919876543210"
 
     async def accept(self) -> None:
         self.accepted = True
@@ -72,6 +81,8 @@ class FakeTransport(AudioTransport):
 
     async def close(self, code: int = 1000, reason: str = "") -> None:
         self.closed = True
+        self.close_code = code
+        self.close_reason = reason
 
 
 class FakeSTT:
@@ -690,3 +701,183 @@ async def test_metrics_line_written_for_interrupted_turn(tmp_path, cfg):
     assert any(
         turn["turn_id"] == 1 and turn["interrupted"] is True for turn in turns
     )
+
+
+# ---- caller ID + graceful hangup -----------------------------------------
+
+
+async def test_caller_phone_reaches_conversation_state(tmp_path, cfg):
+    transport = FakeTransport()
+    transport.caller_phone = "+919812345678"
+    stt = FakeSTT()
+    tts = FakeTTS()
+    brain = ScriptedBrain([])
+    metrics = MetricsSink(tmp_path / "metrics.jsonl")
+    session = build_session(transport, stt, tts, brain, metrics, cfg)
+
+    run_task = asyncio.create_task(session.run())
+    ok = await wait_until(lambda: bool(brain.states))
+    assert ok
+    assert session.caller_phone == "+919812345678"
+    assert brain.states[0].caller_phone == "+919812345678"
+
+    transport.incoming_queue.put_nowait(ClientStop(type="stop"))
+    await asyncio.wait_for(run_task, timeout=1.0)
+
+
+def _end_call_turn(text: str = "ശരി, നന്ദി!") -> list:
+    return [
+        BrainTextDelta(text=text),
+        BrainHangupRequested(reason="completed"),
+        BrainTurnComplete(
+            spoken_text=text,
+            llm_first_token_ms=0.05,
+            fallback_used=False,
+        ),
+    ]
+
+
+async def test_end_call_finishes_audio_waits_for_playback_then_hangs_up(
+    tmp_path, cfg
+):
+    transport = FakeTransport()
+    stt = FakeSTT([STTFinal(utterance_idx=0, text="ഇല്ല, വേറെ ഒന്നും വേണ്ട")])
+    tts = FakeTTS(["ശരി, നന്ദി!"])
+    brain = ScriptedBrain([_end_call_turn()])
+    metrics = MetricsSink(tmp_path / "metrics.jsonl")
+    session = build_session(transport, stt, tts, brain, metrics, cfg)
+
+    run_task = asyncio.create_task(session.run())
+
+    audio_done = await wait_until(
+        lambda: any(
+            isinstance(e, ServerAudioEnd) and e.turn_id == 1
+            for e in transport.sent_events
+        )
+    )
+    assert audio_done
+    await asyncio.sleep(0.1)
+    assert not any(isinstance(e, ServerHangup) for e in transport.sent_events)
+    assert not transport.closed
+
+    transport.incoming_queue.put_nowait(
+        ClientPlaybackDone(type="playback_done", turn_id=1)
+    )
+    closed = await wait_until(lambda: transport.closed)
+    assert closed
+    assert transport.close_reason == "completed"
+    hangups = [e for e in transport.sent_events if isinstance(e, ServerHangup)]
+    assert [e.reason for e in hangups] == ["completed"]
+    assert not any(isinstance(e, ServerError) for e in transport.sent_events)
+
+    await asyncio.wait_for(run_task, timeout=2.0)
+    assert session._state == "idle"
+
+
+async def test_end_call_hangup_falls_back_without_playback_done(
+    tmp_path, cfg, monkeypatch
+):
+    monkeypatch.setattr(VoiceSession, "HANGUP_PLAYBACK_MIN_S", 0.2)
+    monkeypatch.setattr(VoiceSession, "HANGUP_PLAYBACK_MAX_S", 0.2)
+    monkeypatch.setattr(VoiceSession, "HANGUP_PLAYBACK_PAD_S", 0.0)
+
+    transport = FakeTransport()
+    stt = FakeSTT([STTFinal(utterance_idx=0, text="വേണ്ട, നന്ദി")])
+    tts = FakeTTS(["ശരി, നന്ദി!"])
+    brain = ScriptedBrain([_end_call_turn()])
+    metrics = MetricsSink(tmp_path / "metrics.jsonl")
+    session = build_session(transport, stt, tts, brain, metrics, cfg)
+
+    run_task = asyncio.create_task(session.run())
+
+    closed = await wait_until(lambda: transport.closed, timeout=3.0)
+    assert closed
+    assert transport.close_reason == "completed"
+    assert any(isinstance(e, ServerHangup) for e in transport.sent_events)
+    assert not any(isinstance(e, ServerError) for e in transport.sent_events)
+
+    await asyncio.wait_for(run_task, timeout=2.0)
+
+
+# ---- brain-level invariants (redaction + end_call) ------------------------
+
+
+async def test_booking_tool_result_hides_booking_id(
+    cfg, fixed_clock, memory_store
+):
+    book_call = LLMToolCall(
+        id="call_book",
+        name="book_appointment",
+        arguments_json=json.dumps(
+            {
+                "patient_name": "Rahul Menon",
+                "phone_number": "9876543210",
+                "date": "2026-11-25",
+                "time_slot": "10:30",
+                "doctor_name": "anil",
+                "reason": "fever",
+            }
+        ),
+    )
+    llm = ScriptedLLMClient(
+        [[book_call], [LLMTextDelta("അപ്പോയിന്റ്മെന്റ് ബുക്ക് ചെയ്തു.")]]
+    )
+    tools = ToolExecutor(memory_store, cfg, fixed_clock, "sess_hide")
+    brain = ReceptionistBrain(llm, tools, cfg, fixed_clock)
+    state = ConversationState(session_id="sess_hide")
+    brain.start(state)
+
+    events = [event async for event in brain.respond(state, "അതെ, ബുക്ക് ചെയ്യൂ")]
+
+    assert any(isinstance(e, BrainToolFinished) for e in events)
+    assert tools.successful_booking_ids
+    booking_id = next(iter(tools.successful_booking_ids))
+
+    tool_messages = [m for m in state.messages if m["role"] == "tool"]
+    assert tool_messages
+    payload = json.loads(tool_messages[-1]["content"])
+    assert payload["ok"] is True
+    assert "booking_id" not in payload
+    assert booking_id not in tool_messages[-1]["content"]
+
+
+async def test_end_call_yields_hangup_request(cfg, fixed_clock, memory_store):
+    end_call = LLMToolCall(
+        id="call_end", name="end_call", arguments_json='{"reason":"completed"}'
+    )
+    llm = ScriptedLLMClient(
+        [[LLMTextDelta("ശരി, നന്ദി! നാളെ കാണാം."), end_call]]
+    )
+    tools = ToolExecutor(memory_store, cfg, fixed_clock, "sess_end")
+    brain = ReceptionistBrain(llm, tools, cfg, fixed_clock)
+    state = ConversationState(session_id="sess_end")
+    brain.start(state)
+
+    events = [event async for event in brain.respond(state, "ഇല്ല, നന്ദി")]
+
+    hangups = [e for e in events if isinstance(e, BrainHangupRequested)]
+    assert [h.reason for h in hangups] == ["completed"]
+    roles = [m["role"] for m in state.messages]
+    assert roles == ["assistant", "user", "assistant", "tool", "assistant"]
+    result = json.loads(state.messages[3]["content"])
+    assert result == {"ok": True, "call_ended": True}
+
+
+async def test_caller_phone_is_injected_into_system_context(
+    cfg, fixed_clock, memory_store
+):
+    llm = ScriptedLLMClient([[LLMTextDelta("ശരി.")]])
+    tools = ToolExecutor(memory_store, cfg, fixed_clock, "sess_phone")
+    brain = ReceptionistBrain(llm, tools, cfg, fixed_clock)
+    state = ConversationState(
+        session_id="sess_phone", caller_phone="+919876543210"
+    )
+    brain.start(state)
+
+    _ = [event async for event in brain.respond(state, "ഹലോ")]
+
+    system_texts = [
+        m["content"] for m in llm.calls[0] if m["role"] == "system"
+    ]
+    assert any("+919876543210" in text for text in system_texts)
+

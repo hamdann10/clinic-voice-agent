@@ -11,6 +11,21 @@
   const DUCK_GAIN = 0.2;
   const DUCK_RESTORE_MS = 800;
 
+  const DEMO_CALLER_PHONE = "+919876543210";
+  const CALLER_PHONE = (() => {
+    const configured =
+      typeof window.CLINIC_CALLER_PHONE === "string"
+        ? window.CLINIC_CALLER_PHONE.trim()
+        : "";
+    if (configured) {
+      return configured;
+    }
+    const fromQuery = (
+      new URLSearchParams(location.search).get("caller_phone") || ""
+    ).trim();
+    return fromQuery || DEMO_CALLER_PHONE;
+  })();
+
   const STATE_LABELS = {
     idle: "Idle",
     connecting: "Connecting",
@@ -246,6 +261,34 @@
     }
   }
 
+  function onServerHangup(event) {
+    // A normal "we are done" close: no error banner, just stop cleanly.
+    stopRequested = true;
+    pendingPlaybackTurn = null;
+    drainedTurnId = null;
+    if (duckTimer !== null) {
+      clearTimeout(duckTimer);
+      duckTimer = null;
+    }
+    ducked = false;
+    loudBatches = 0;
+    if (ws) {
+      const socket = ws;
+      ws = null;
+      try {
+        socket.close();
+      } catch (_error) {
+        /* already closing */
+      }
+    }
+    void cleanupAudio();
+    startBtn.disabled = false;
+    stopBtn.disabled = true;
+    setState("idle");
+    window.__voiceAgent.lastHangup =
+      event && event.reason ? event.reason : "completed";
+  }
+
   function handleServerEvent(event) {
     switch (event.type) {
       case "session":
@@ -274,6 +317,9 @@
         break;
       case "error":
         onServerError(event);
+        break;
+      case "hangup":
+        onServerHangup(event);
         break;
       default:
         break;
@@ -410,6 +456,7 @@
           sample_rate: CAPTURE_RATE,
           encoding: "linear16",
           client_version: VERSION,
+          caller_phone: CALLER_PHONE,
         });
         stopBtn.disabled = false;
       };

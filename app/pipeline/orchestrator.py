@@ -9,6 +9,7 @@ import time
 from typing import AsyncIterator, Callable
 
 from app.brain.receptionist import (
+    BrainHangupRequested,
     BrainTextDelta,
     BrainToolFinished,
     BrainToolStarted,
@@ -37,6 +38,7 @@ from app.transport.protocol import (
     ServerAudioStart,
     ServerClear,
     ServerError,
+    ServerHangup,
     ServerMetrics,
     ServerSession,
     ServerState,
@@ -75,6 +77,10 @@ def _drain_sentences(buffer: str) -> tuple[list[str], str]:
 class VoiceSession:
     INACTIVITY_PROMPT_S: float = 20.0       # play "still_there" once
     INACTIVITY_HANGUP_S: float = 45.0       # after prompt: send ServerError(session_timeout, fatal=True), close
+    HANGUP_PLAYBACK_PAD_S: float = 1.0      # grace after the goodbye finishes playing
+    HANGUP_PLAYBACK_MIN_S: float = 1.5
+    HANGUP_PLAYBACK_MAX_S: float = 10.0
+    OUTPUT_BYTES_PER_S: int = 24000 * 2     # PCM16 mono output
 
     def __init__(
         self,
@@ -99,6 +105,7 @@ class VoiceSession:
         self.max_session_s = max_session_s
 
         self.turn_id: int = 0
+        self.caller_phone: str | None = None
         self._state = "idle"
         self._conversation_state: ConversationState | None = None
         self._turn_task: asyncio.Task | None = None
@@ -115,9 +122,15 @@ class VoiceSession:
         self._hangup_at: float = 0.0
         self._inactivity_prompted: bool = False
 
+        self._playback_events: dict[int, asyncio.Event] = {}
+        self._audio_bytes: dict[int, int] = {}
+        self._hangup_requested: bool = False
+        self._hangup_reason: str = "completed"
+
     # ---- public API ----------------------------------------------------
     async def run(self) -> None:
         await self.transport.accept()
+        self.caller_phone = getattr(self.transport, "caller_phone", None)
         await self.transport.send_event(
             ServerSession(
                 session_id=self.session_id,
@@ -125,7 +138,9 @@ class VoiceSession:
                 output_encoding="linear16",
             )
         )
-        self._conversation_state = ConversationState(session_id=self.session_id)
+        self._conversation_state = ConversationState(
+            session_id=self.session_id, caller_phone=self.caller_phone
+        )
         self.brain.start(self._conversation_state)
 
         self.turn_id = 0
@@ -150,6 +165,9 @@ class VoiceSession:
                         await self._cancel_turn_task()
                         return
                     if isinstance(item, ClientPlaybackDone):
+                        done_event = self._playback_events.get(item.turn_id)
+                        if done_event is not None:
+                            done_event.set()
                         if item.turn_id == self.turn_id:
                             await self._set_state("listening")
                         continue
@@ -294,6 +312,10 @@ class VoiceSession:
     async def _start_turn(self, user_text: str) -> None:
         self.turn_id += 1
         turn_id = self.turn_id
+        self._playback_events[turn_id] = asyncio.Event()
+        self._audio_bytes[turn_id] = 0
+        self._hangup_requested = False
+        self._hangup_reason = "completed"
         metrics = TurnMetrics(session_id=self.session_id, turn_id=turn_id)
         metrics.t_speech_end = self._speech_end_at
         self._speech_end_at = None
@@ -385,6 +407,10 @@ class VoiceSession:
                             status="ok" if event.result.get("ok") else "error",
                         )
                     )
+                elif isinstance(event, BrainHangupRequested):
+                    # Keep streaming the goodbye; hang up after audio playback.
+                    self._hangup_requested = True
+                    self._hangup_reason = event.reason
                 elif isinstance(event, BrainTurnComplete):
                     await queue_text("", flush=True)
                     metrics.fallback_used = event.fallback_used
@@ -399,6 +425,8 @@ class VoiceSession:
                     await tts_queue.put(None)
             await tts_task
             await self.transport.send_event(metrics.to_event())
+            if self._hangup_requested:
+                await self._shielded_terminate(turn_id, self._hangup_reason)
         finally:
             if not tts_task.done():
                 tts_task.cancel()
@@ -425,6 +453,9 @@ class VoiceSession:
             async for pcm in self._tts_client.synthesize_stream(text_chunks()):
                 if metrics.t_tts_first_audio is None:
                     metrics.t_tts_first_audio = time.perf_counter()
+                self._audio_bytes[turn_id] = (
+                    self._audio_bytes.get(turn_id, 0) + len(pcm)
+                )
                 await self.transport.send_audio(pcm, turn_id)
         except TTSError as exc:
             logger.error(
@@ -448,7 +479,61 @@ class VoiceSession:
         for offset in range(0, len(pcm), chunk_size):
             await self.transport.send_audio(pcm[offset : offset + chunk_size], turn_id)
         if len(pcm) > 0:
+            self._audio_bytes[turn_id] = (
+                self._audio_bytes.get(turn_id, 0) + len(pcm)
+            )
             await self.transport.send_event(ServerAudioEnd(turn_id=turn_id))
+
+    # ---- graceful hangup -------------------------------------------------
+    def _playback_timeout_s(self, turn_id: int) -> float:
+        duration = self._audio_bytes.get(turn_id, 0) / self.OUTPUT_BYTES_PER_S
+        return min(
+            self.HANGUP_PLAYBACK_MAX_S,
+            max(
+                self.HANGUP_PLAYBACK_MIN_S,
+                duration + self.HANGUP_PLAYBACK_PAD_S,
+            ),
+        )
+
+    async def _await_playback(self, turn_id: int) -> None:
+        done_event = self._playback_events.get(turn_id)
+        if done_event is None:
+            return
+        try:
+            await asyncio.wait_for(
+                done_event.wait(), timeout=self._playback_timeout_s(turn_id)
+            )
+        except asyncio.TimeoutError:
+            logger.info(
+                "hangup_playback_timeout session_id=%s turn_id=%d",
+                self.session_id,
+                turn_id,
+            )
+
+    async def _terminate_call(self, turn_id: int, reason: str) -> None:
+        """Hang up after the goodbye audio played, without an error frame."""
+        await self._await_playback(turn_id)
+        logger.info(
+            "call_completed session_id=%s turn_id=%d reason=%s",
+            self.session_id,
+            turn_id,
+            _ascii(reason),
+        )
+        await self.transport.send_event(ServerHangup(reason=reason))
+        await self._set_state("idle")
+        await self.transport.close(code=1000, reason="completed")
+        self._stop_event.set()
+
+    async def _shielded_terminate(self, turn_id: int, reason: str) -> None:
+        """A barge-in cancels the turn task; never truncate the hangup."""
+        terminate = asyncio.ensure_future(
+            self._terminate_call(turn_id, reason)
+        )
+        try:
+            await asyncio.shield(terminate)
+        except asyncio.CancelledError:
+            await terminate
+            raise
 
     # ---- lifecycle helpers ----------------------------------------------
     async def _close_stt(self) -> None:

@@ -54,6 +54,8 @@ class BrowserWebSocketTransport(AudioTransport):
         self._websocket = websocket
         self._allowed_origins = set(allowed_origins)
         self._send_lock = asyncio.Lock()
+        # Set from ClientStart in accept(); read by the pipeline as caller ID.
+        self.caller_phone: str | None = None
 
     # ---- low-level sends --------------------------------------------------
     async def _send_json(self, event: ServerEvent) -> None:
@@ -128,6 +130,7 @@ class BrowserWebSocketTransport(AudioTransport):
         if isinstance(message, _BadMessage) or not isinstance(message, ClientStart):
             await self._close(CLOSE_NO_START_CODE, "no_start")
             raise TransportClosed("no_start")
+        self.caller_phone = (message.caller_phone or "").strip() or None
 
     async def send_audio(self, pcm: bytes, turn_id: int) -> None:
         if self._websocket.application_state != WebSocketState.CONNECTED:

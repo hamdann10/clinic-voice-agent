@@ -38,6 +38,48 @@ CALLBACK_INSTRUCTION = (
     "their phone number."
 )
 
+CALL_ENDING_RULES = (
+    "CALL CLOSING: Never read out a booking ID, reference code, UUID, or any "
+    "long code to the caller, even if a tool result contains one. After a "
+    "booking or callback is confirmed, ask: വേറെ എന്തെങ്കിലും സഹായം വേണോ? "
+    "If the caller says no (ഇല്ല, വേണ്ട, നന്ദി, that's all), say a short "
+    "goodbye: ശരി, നന്ദി! നാളെ കാണാം. and call end_call with "
+    'reason "completed".'
+)
+
+CALLER_PHONE_CONTEXT = (
+    "The caller is phoning from {phone}. Never ask them to dictate their "
+    "10-digit number first; confirm this number naturally: ഇപ്പോൾ വിളിക്കുന്ന "
+    "ഈ നമ്പർ തന്നെയല്ലേ contact നമ്പർ ആയി കൊടുക്കേണ്ടത്? Only ask for a "
+    "different number if they say this one is wrong."
+)
+
+END_CALL_SCHEMA: dict = {
+    "type": "function",
+    "function": {
+        "name": "end_call",
+        "description": (
+            "Hang up the phone after the caller has no more requests. Say "
+            "the goodbye first, then call this tool."
+        ),
+        "parameters": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "reason": {
+                    "type": "string",
+                    "description": "Short reason, e.g. completed",
+                },
+            },
+        },
+    },
+}
+
+BRAIN_TOOL_SCHEMAS: list[dict] = [*TOOL_SCHEMAS, END_CALL_SCHEMA]
+
+_ID_FIELDS = ("booking_id", "callback_id")
+
+
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?।])\s+")
 _MAX_SENTENCE_BUFFER = 120
 
@@ -69,8 +111,19 @@ class BrainTurnComplete:
     fallback_used: bool
 
 
+@dataclass(frozen=True)
+class BrainHangupRequested:
+    """The model decided the call is over; the pipeline should hang up."""
+
+    reason: str = "completed"
+
+
 BrainEvent = (
-    BrainTextDelta | BrainToolStarted | BrainToolFinished | BrainTurnComplete
+    BrainTextDelta
+    | BrainToolStarted
+    | BrainToolFinished
+    | BrainTurnComplete
+    | BrainHangupRequested
 )
 
 
@@ -80,6 +133,7 @@ class ConversationState:
     messages: list[dict] = field(default_factory=list)
     failed_understandings: int = 0
     callback_logged: bool = False
+    caller_phone: str | None = None
 
 
 def _count_letters(text: str) -> int:
@@ -120,6 +174,20 @@ def _safe_arguments(arguments_json: str) -> dict:
     except (json.JSONDecodeError, TypeError):
         return {}
     return parsed if isinstance(parsed, dict) else {}
+
+
+def _end_call_reason(arguments_json: str) -> str:
+    raw = _safe_arguments(arguments_json).get("reason")
+    if not isinstance(raw, str) or not raw.strip():
+        return "completed"
+    return raw.strip()[:40]
+
+
+def _tool_result_for_llm(result: dict) -> dict:
+    """Strip opaque identifiers: the model must never see or speak them."""
+    if not isinstance(result, dict):
+        return result
+    return {key: value for key, value in result.items() if key not in _ID_FIELDS}
 
 
 def _assistant_tool_calls_message(tool_call: LLMToolCall) -> dict:
@@ -203,14 +271,23 @@ class ReceptionistBrain:
         turn_msgs: list[dict] = [{"role": "user", "content": user_text}]
         if _count_letters(user_text) >= 2:
             state.failed_understandings = 0
-        # Turn-local nudge: it must not persist in history, otherwise every
-        # later turn would keep telling the model to offer a callback.
-        callback_instruction: dict | None = None
+        # Turn-local nudges: they must not persist in history, otherwise every
+        # later turn would keep telling the model the same thing.
+        turn_notes: list[dict] = []
         if state.failed_understandings >= 2 and not state.callback_logged:
-            callback_instruction = {
-                "role": "system",
-                "content": CALLBACK_INSTRUCTION,
-            }
+            turn_notes.append(
+                {"role": "system", "content": CALLBACK_INSTRUCTION}
+            )
+        if state.caller_phone:
+            turn_notes.append(
+                {
+                    "role": "system",
+                    "content": CALLER_PHONE_CONTEXT.format(
+                        phone=state.caller_phone
+                    ),
+                }
+            )
+        turn_notes.append({"role": "system", "content": CALL_ENDING_RULES})
 
         system_msg = {
             "role": "system",
@@ -218,16 +295,14 @@ class ReceptionistBrain:
         }
 
         def llm_messages() -> list[dict]:
-            messages = [system_msg] + state.messages + turn_msgs
-            if callback_instruction is not None:
-                messages.insert(1, callback_instruction)
-            return messages
+            return [system_msg] + turn_notes + state.messages + turn_msgs
 
         spoken_parts: list[str] = []
         spoken_text = ""
         llm_first_token_ms: float | None = None
         fallback_used = False
         callback_ok = False
+        hangup_reason: str | None = None
 
         try:
             rounds = 0
@@ -238,7 +313,7 @@ class ReceptionistBrain:
                 try:
                     async for chunk in self._llm.stream_chat(
                         llm_messages(),
-                        TOOL_SCHEMAS,
+                        BRAIN_TOOL_SCHEMAS,
                     ):
                         if isinstance(chunk, LLMTextDelta):
                             if llm_first_token_ms is None:
@@ -280,6 +355,22 @@ class ReceptionistBrain:
                             )
 
                             started = time.perf_counter()
+                            if chunk.name == "end_call":
+                                # Control-flow tool: never dispatched to the
+                                # store. The goodbye has already been spoken.
+                                hangup_reason = _end_call_reason(
+                                    chunk.arguments_json
+                                )
+                                result = {"ok": True, "call_ended": True}
+                                turn_msgs.append(
+                                    _tool_result_message(chunk.id, result)
+                                )
+                                yield BrainToolFinished(
+                                    name="end_call",
+                                    result=result,
+                                    duration_ms=0.0,
+                                )
+                                break
                             if chunk.name == "book_appointment":
                                 task = asyncio.ensure_future(
                                     self._tools.execute(
@@ -294,7 +385,8 @@ class ReceptionistBrain:
                                     result = await task
                                     turn_msgs.append(
                                         _tool_result_message(
-                                            chunk.id, result
+                                            chunk.id,
+                                            _tool_result_for_llm(result),
                                         )
                                     )
                                     raise
@@ -307,7 +399,9 @@ class ReceptionistBrain:
                                 time.perf_counter() - started
                             ) * 1000
                             turn_msgs.append(
-                                _tool_result_message(chunk.id, result)
+                                _tool_result_message(
+                                    chunk.id, _tool_result_for_llm(result)
+                                )
                             )
                             if (
                                 chunk.name == "log_callback_request"
@@ -336,6 +430,8 @@ class ReceptionistBrain:
                     yield event
                 buffer = ""
 
+                if hangup_reason is not None:
+                    break
                 if not made_tool_call:
                     break
             else:
@@ -357,6 +453,9 @@ class ReceptionistBrain:
                 )
             if callback_ok:
                 state.callback_logged = True
+
+        if hangup_reason is not None:
+            yield BrainHangupRequested(reason=hangup_reason)
 
         yield BrainTurnComplete(
             spoken_text=spoken_text,

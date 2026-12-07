@@ -15,6 +15,8 @@ class ClientStart(BaseModel):
     sample_rate: Literal[16000]
     encoding: Literal["linear16"]
     client_version: str
+    # Optional caller ID supplied by the browser/demo client or telephony leg.
+    caller_phone: str | None = None
 
 
 class ClientStop(BaseModel):
@@ -73,6 +75,11 @@ class ServerClear(BaseModel):
     turn_id: int
 
 
+class ServerHangup(BaseModel):
+    type: Literal["hangup"] = "hangup"
+    reason: str = "completed"
+
+
 class ServerTool(BaseModel):
     type: Literal["tool"] = "tool"
     name: str
@@ -111,6 +118,7 @@ ServerEvent = (
     | ServerAudioStart
     | ServerAudioEnd
     | ServerClear
+    | ServerHangup
     | ServerTool
     | ServerMetrics
     | ServerError
