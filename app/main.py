@@ -4,6 +4,7 @@ import os
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -45,6 +46,42 @@ CLINIC_TZ = "Asia/Kolkata"
 CHECKING_FILLER_IDS = [f"checking_{index}" for index in range(1, 6)]
 
 logger = logging.getLogger(__name__)
+
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _ascii_log(value: str) -> str:
+    """ASCII-safe, length-capped log text (headers are caller-controlled)."""
+    return (value or "").encode("ascii", "replace").decode("ascii")[:200]
+
+
+def _ws_origin_allowed(
+    origin: str, host_header: str, allowed: set[str]
+) -> bool:
+    """Accept same-origin browsers, loopback dev servers and ALLOWED_ORIGINS.
+
+    Railway terminates TLS and forwards the public ``Host`` header while the
+    browser still sends ``Origin: https://<public-host>``. Comparing the Origin
+    host to that Host header keeps the UI working behind the proxy without
+    hardcoding the deployment domain. Only the host is compared: the internal
+    scheme (``ws``/``http``) is rewritten by the proxy anyway.
+    """
+    candidate = (origin or "").strip().rstrip("/")
+    if not candidate:
+        return False
+    normalized = candidate.casefold()
+    if normalized in allowed:
+        return True
+    parsed = urlsplit(normalized)
+    if parsed.scheme not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").strip()
+    if not host:
+        return False
+    if host in _LOOPBACK_HOSTS:
+        return True
+    request_host = urlsplit("//" + (host_header or "").strip()).hostname or ""
+    return bool(request_host) and host == request_host.casefold()
 
 
 def _build_tts(
@@ -199,6 +236,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.websocket("/ws")
     async def voice_websocket(websocket: WebSocket) -> None:
         state = websocket.app.state
+        origin = (websocket.headers.get("origin") or "").strip()
+        host_header = (websocket.headers.get("host") or "").strip()
+        if not _ws_origin_allowed(
+            origin, host_header, state.settings.allowed_origin_set()
+        ):
+            logger.warning(
+                "ws_origin_rejected origin=%s host=%s",
+                _ascii_log(origin),
+                _ascii_log(host_header),
+            )
+            await websocket.close(code=1008, reason="origin")
+            return
         session_id = uuid4().hex[:12]
         executor = ToolExecutor(
             state.store, state.cfg, SystemClock(ZoneInfo(CLINIC_TZ)), session_id
@@ -210,13 +259,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             SystemClock(ZoneInfo(CLINIC_TZ)),
             store=state.store,
         )
-        transport = BrowserWebSocketTransport(
-            websocket,
-            {
-                f"http://127.0.0.1:{state.settings.port}",
-                f"http://localhost:{state.settings.port}",
-            },
-        )
+        transport = BrowserWebSocketTransport(websocket, {origin})
         session = VoiceSession(
             transport=transport,
             stt_factory=lambda fmt: SarvamSTTClient(

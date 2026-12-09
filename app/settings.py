@@ -35,6 +35,9 @@ class Settings(BaseSettings):
     clinic_config_path: Path = Path("clinic_config.json")
     host: str = "127.0.0.1"
     port: int = 8000
+    # Comma-separated extra WebSocket origins, e.g.
+    # "https://clinic.example.com,https://staging.example.com".
+    allowed_origins: str = ""
     log_level: str = "INFO"
     latency_log_path: Path = Path("logs/latency.jsonl")
     sheets_failed_log_path: Path = Path("logs/sheets_failed.jsonl")
@@ -56,6 +59,14 @@ class Settings(BaseSettings):
                 "ELEVENLABS_VOICE_ID must be set when TTS_PROVIDER=elevenlabs"
             )
         return self
+
+    def allowed_origin_set(self) -> set[str]:
+        """Parse ``ALLOWED_ORIGINS`` into normalized ``scheme://host[:port]``."""
+        return {
+            origin.strip().rstrip("/").casefold()
+            for origin in self.allowed_origins.split(",")
+            if origin.strip()
+        }
 
 
 @lru_cache(maxsize=1)
