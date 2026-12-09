@@ -42,7 +42,7 @@
       "working_hours": { "mon": [["10:00", "13:00"]], "wed": [["10:00", "13:00"]], "fri": [["16:00", "19:00"]] }
     }
   ],
-  "keyterms": ["Sree Clinic", "ശ്രീ ക്ലിനിക്", "Anil Kumar", "Lakshmi Nair", "appointment", "paediatrician"],
+  "keyterms": ["Dero Skin Clinic", "ഡെറോ സ്കിൻ ക്ലിനിക്", "Anil Kumar", "Lakshmi Nair", "appointment", "paediatrician"],
   "speech": {
     "language_code": "ml-IN",
     "stt_model": "saaras:v4",
@@ -56,9 +56,9 @@
     "tts_pace": 1.02,
     "tts_enable_preprocessing": true
   },
-  "greeting_ml": "നമസ്കാരം, ശ്രീ ക്ലിനിക്കിലേക്ക് സ്വാഗതം. ഞാൻ മീര. എങ്ങനെ സഹായിക്കണം?",
+  "greeting_ml": "നമസ്കാരം, ഡെറോ സ്കിൻ ക്ലിനിക്കിലേക്ക് സ്വാഗതം. ഞാൻ മീര. എങ്ങനെ സഹായിക്കണം?",
   "fillers": [
-    { "id": "greeting", "text": "നമസ്കാരം, ശ്രീ ക്ലിനിക്കിലേക്ക് സ്വാഗതം. ഞാൻ മീര. എങ്ങനെ സഹായിക്കണം?" },
+    { "id": "greeting", "text": "നമസ്കാരം, ഡെറോ സ്കിൻ ക്ലിനിക്കിലേക്ക് സ്വാഗതം. ഞാൻ മീര. എങ്ങനെ സഹായിക്കണം?" },
     { "id": "checking", "text": "ഒരു നിമിഷം, ഞാൻ ചെക്ക് ചെയ്യാം..." },
     { "id": "booking", "text": "ശരി, ഞാൻ ബുക്ക് ചെയ്യുകയാണ്, ഒരു നിമിഷം..." },
     { "id": "still_there", "text": "ഹലോ, നിങ്ങൾ ലൈനിൽ ഉണ്ടോ?" },

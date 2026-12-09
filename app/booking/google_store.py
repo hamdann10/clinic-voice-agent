@@ -1,10 +1,13 @@
 import asyncio
 import json
 import logging
+import random
+import re
 import socket
 import uuid
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import httplib2
 from google.oauth2 import service_account
@@ -31,7 +34,8 @@ from app.booking.slots import (
     validate_request_date,
 )
 from app.clock import Clock
-from app.config import ClinicConfig, Doctor
+from app.config import ClinicConfig, Doctor, IntegrationSettings
+from app.notifications.clinic_bot import normalize_indian_phone
 from app.settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -69,6 +73,9 @@ _RETRY_STATUSES = {429, 500, 502, 503, 504}
 _RETRY_DELAYS = (0.5, 1.0, 2.0)
 _MAX_ATTEMPTS = 3
 
+IST = ZoneInfo("Asia/Kolkata")
+_BOOKING_ID_RE = re.compile(r"DERO-\d{4}")
+
 
 def _weekday_key(day: date) -> str:
     return WEEKDAY_KEYS[day.weekday()]
@@ -92,9 +99,7 @@ class GoogleBookingStore(BookingStore):
         self._clock = clock
 
         if calendar_service is None or sheets_service is None:
-            credentials = service_account.Credentials.from_service_account_file(
-                str(settings.google_service_account_file), scopes=SCOPES
-            )
+            credentials = self._load_credentials(settings)
             http = AuthorizedHttp(credentials, http=httplib2.Http(timeout=10))
             if calendar_service is None:
                 calendar_service = build(
@@ -110,6 +115,21 @@ class GoogleBookingStore(BookingStore):
         self._calendar_lock = asyncio.Lock()
         self._sheets_lock = asyncio.Lock()
         self._doctor_locks: dict[str, asyncio.Lock] = {}
+        self._used_booking_ids: set[str] = set()
+
+    @staticmethod
+    def _load_credentials(settings: Settings):
+        """Prefer inline Railway credentials, then the local service file."""
+        integration = IntegrationSettings()
+        raw = integration.GOOGLE_CREDENTIALS_JSON.strip()
+        if raw:
+            info = json.loads(raw)
+            return service_account.Credentials.from_service_account_info(
+                info, scopes=SCOPES
+            )
+        return service_account.Credentials.from_service_account_file(
+            str(settings.google_service_account_file), scopes=SCOPES
+        )
 
     # ---- infrastructure ----------------------------------------------
     def _lock_for(self, doctor_id: str) -> asyncio.Lock:
@@ -166,6 +186,30 @@ class GoogleBookingStore(BookingStore):
             if doctor.id == doctor_id:
                 return doctor
         return None
+
+    @staticmethod
+    def _booking_id_from_event(event: dict) -> str | None:
+        private = (event.get("extendedProperties") or {}).get("private") or {}
+        candidate = str(private.get("booking_id") or "")
+        if _BOOKING_ID_RE.fullmatch(candidate):
+            return candidate
+        match = _BOOKING_ID_RE.search(str(event.get("description") or ""))
+        return match.group(0) if match else None
+
+    @staticmethod
+    def _stable_booking_id(key: str) -> str:
+        """Derive a stable DERO id for events created before this format."""
+        return f"DERO-{1000 + int(key[:8], 16) % 9000}"
+
+    def _new_booking_id(self, existing: set[str] | None = None) -> str:
+        taken = set(self._used_booking_ids)
+        if existing:
+            taken.update(existing)
+        while True:
+            candidate = f"DERO-{random.randint(1000, 9999)}"
+            if candidate not in taken:
+                self._used_booking_ids.add(candidate)
+                return candidate
 
     def _validate_slot(
         self, req: BookingRequest, doctor: Doctor, now: datetime
@@ -307,8 +351,13 @@ class GoogleBookingStore(BookingStore):
             )
             for event in (list_resp or {}).get("items", []):
                 if event.get("status") != "cancelled":
+                    booking_id = (
+                        self._booking_id_from_event(event)
+                        or self._stable_booking_id(key)
+                    )
+                    self._used_booking_ids.add(booking_id)
                     return BookingResult(
-                        booking_id=key,
+                        booking_id=booking_id,
                         calendar_event_id=event.get("id", ""),
                         doctor_id=doctor.id,
                         doctor_name=doctor.display_name,
@@ -332,11 +381,14 @@ class GoogleBookingStore(BookingStore):
                 raise SlotUnavailableError(alternatives=alternatives)
 
             # 3) Insert the event (never with attendees).
+            booking_id = self._new_booking_id()
+            phone = normalize_indian_phone(req.phone_number) or req.phone_number
             body = {
                 "summary": f"{req.patient_name} - "
                 f"{req.reason or 'Consultation'}",
                 "description": (
-                    f"Phone: {req.phone_number}\nReason: {req.reason}\n"
+                    f"Booking ID: {booking_id}\n"
+                    f"Phone: {phone}\nReason: {req.reason}\n"
                     f"Booked by AI receptionist (session {req.session_id})"
                 ),
                 "start": {
@@ -350,7 +402,8 @@ class GoogleBookingStore(BookingStore):
                 "extendedProperties": {
                     "private": {
                         "booking_key": key,
-                        "phone": req.phone_number,
+                        "booking_id": booking_id,
+                        "phone": phone,
                         "session_id": req.session_id,
                     }
                 },
@@ -365,11 +418,16 @@ class GoogleBookingStore(BookingStore):
             event_id = (insert_resp or {}).get("id", "")
 
             # 4) Sheets append. A failure here never fails the booking.
+            now_ist = (
+                now.astimezone(IST)
+                if now.tzinfo is not None
+                else now.replace(tzinfo=IST)
+            )
             row = [
-                now.isoformat(timespec="seconds"),
-                key,
+                now_ist.isoformat(timespec="seconds"),
+                booking_id,
                 req.patient_name,
-                req.phone_number,
+                phone,
                 req.date.isoformat(),
                 req.start.strftime("%H:%M"),
                 doctor.id,
@@ -410,7 +468,7 @@ class GoogleBookingStore(BookingStore):
                 )
 
             return BookingResult(
-                booking_id=key,
+                booking_id=booking_id,
                 calendar_event_id=event_id,
                 doctor_id=doctor.id,
                 doctor_name=doctor.display_name,

@@ -14,6 +14,8 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field
+from datetime import date as date_type
+from datetime import time as time_type
 from typing import AsyncIterator
 
 from app.brain.llm import (
@@ -30,8 +32,26 @@ from app.brain.prompts import (
 from app.brain.tools import TOOL_SCHEMAS, ToolExecutor
 from app.clock import Clock
 from app.config import ClinicConfig
+from app.notifications.clinic_bot import ClinicBotBridge, normalize_indian_phone
 
 logger = logging.getLogger(__name__)
+
+CLINIC_PROMPT_NAME = "Dero Skin Clinic"
+CLINIC_PROMPT_NAME_ML = "ഡെറോ സ്കിൻ ക്ലിനിക്"
+_MONTH_LABELS = (
+    "Jan",
+    "Feb",
+    "Mar",
+    "Apr",
+    "May",
+    "Jun",
+    "Jul",
+    "Aug",
+    "Sep",
+    "Oct",
+    "Nov",
+    "Dec",
+)
 
 CALLBACK_INSTRUCTION = (
     "The caller was not understood twice. Offer a callback now and ask for "
@@ -122,6 +142,7 @@ class BrainTurnComplete:
     spoken_text: str
     llm_first_token_ms: float | None
     fallback_used: bool
+    booking_succeeded: bool = False
 
 
 @dataclass(frozen=True)
@@ -147,6 +168,7 @@ class ConversationState:
     failed_understandings: int = 0
     callback_logged: bool = False
     caller_phone: str | None = None
+    booking_succeeded: bool = False
 
 
 def _count_letters(text: str) -> int:
@@ -203,6 +225,26 @@ def _tool_result_for_llm(result: dict) -> dict:
     return {key: value for key, value in result.items() if key not in _ID_FIELDS}
 
 
+def _format_booking_date(raw: object) -> str:
+    """Render ``YYYY-MM-DD`` as ``DD Mon YYYY`` (e.g. ``12 Dec 2026``)."""
+    try:
+        day = date_type.fromisoformat(str(raw))
+    except (TypeError, ValueError):
+        return str(raw or "")
+    return f"{day.day:02d} {_MONTH_LABELS[day.month - 1]} {day.year}"
+
+
+def _format_booking_time(raw: object) -> str:
+    """Render ``HH:MM`` as 12-hour time without a leading zero."""
+    try:
+        value = time_type.fromisoformat(str(raw))
+    except (TypeError, ValueError):
+        return str(raw or "")
+    hour12 = value.hour % 12 or 12
+    suffix = "AM" if value.hour < 12 else "PM"
+    return f"{hour12}:{value.minute:02d} {suffix}"
+
+
 def _assistant_tool_calls_message(tool_call: LLMToolCall) -> dict:
     return {
         "role": "assistant",
@@ -249,11 +291,64 @@ class ReceptionistBrain:
         tools: ToolExecutor,
         cfg: ClinicConfig,
         clock: Clock,
+        clinic_bot_bridge: ClinicBotBridge | None = None,
     ) -> None:
         self._llm = llm
         self._tools = tools
         self._cfg = cfg
         self._clock = clock
+        self._clinic_bot_bridge = clinic_bot_bridge
+
+    def _prompt_config(self) -> ClinicConfig:
+        """Keep the live prompt on the Dero brand without changing health data."""
+        clinic = self._cfg.clinic
+        if (
+            clinic.name == CLINIC_PROMPT_NAME
+            and clinic.name_ml == CLINIC_PROMPT_NAME_ML
+        ):
+            return self._cfg
+        return self._cfg.model_copy(
+            update={
+                "clinic": clinic.model_copy(
+                    update={
+                        "name": CLINIC_PROMPT_NAME,
+                        "name_ml": CLINIC_PROMPT_NAME_ML,
+                    }
+                )
+            }
+        )
+
+    def _after_booking(
+        self,
+        state: ConversationState,
+        result: dict,
+        arguments_json: str,
+    ) -> None:
+        """Fire the Clinic-Bot notification only after the store confirmed."""
+        if not isinstance(result, dict) or not result.get("ok"):
+            return
+        state.booking_succeeded = True
+
+        bridge = self._clinic_bot_bridge
+        if bridge is None:
+            return
+
+        args = _safe_arguments(arguments_json)
+        phone = normalize_indian_phone(str(args.get("phone_number") or ""))
+        if not phone:
+            logger.warning("clinic_bot_failed reason=invalid_phone")
+            return
+        try:
+            bridge.fire_booking(
+                patient_name=str(args.get("patient_name") or ""),
+                phone=phone,
+                booking_id=str(result.get("booking_id") or ""),
+                treatment=str(args.get("reason") or "Consultation"),
+                date_str=_format_booking_date(result.get("date")),
+                time_str=_format_booking_time(result.get("time")),
+            )
+        except Exception:  # noqa: BLE001 - notifications never break a turn
+            logger.warning("clinic_bot_failed reason=schedule_error")
 
     # ---- session lifecycle -------------------------------------------
     def start(self, state: ConversationState) -> None:
@@ -305,7 +400,9 @@ class ReceptionistBrain:
 
         system_msg = {
             "role": "system",
-            "content": build_system_prompt(self._cfg, self._clock.now()),
+            "content": build_system_prompt(
+                self._prompt_config(), self._clock.now()
+            ),
         }
 
         def llm_messages() -> list[dict]:
@@ -393,10 +490,16 @@ class ReceptionistBrain:
                                 )
                                 try:
                                     result = await asyncio.shield(task)
+                                    self._after_booking(
+                                        state, result, chunk.arguments_json
+                                    )
                                 except asyncio.CancelledError:
                                     # The booking must finish; commit its
                                     # result, then let the cancellation out.
                                     result = await task
+                                    self._after_booking(
+                                        state, result, chunk.arguments_json
+                                    )
                                     turn_msgs.append(
                                         _tool_result_message(
                                             chunk.id,
@@ -475,4 +578,5 @@ class ReceptionistBrain:
             spoken_text=spoken_text,
             llm_first_token_ms=llm_first_token_ms,
             fallback_used=fallback_used,
+            booking_succeeded=state.booking_succeeded,
         )

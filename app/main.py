@@ -1,11 +1,13 @@
 from contextlib import asynccontextmanager
 import logging
+import os
 import sys
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+import uvicorn
 from fastapi import FastAPI, WebSocket
 from fastapi.responses import JSONResponse
 from starlette.staticfiles import StaticFiles
@@ -16,7 +18,13 @@ from app.brain.llm import GroqLLMClient
 from app.brain.receptionist import ReceptionistBrain
 from app.brain.tools import ToolExecutor
 from app.clock import Clock, SystemClock
-from app.config import ClinicConfig, ConfigError, load_clinic_config
+from app.config import (
+    ClinicConfig,
+    ConfigError,
+    IntegrationSettings,
+    load_clinic_config,
+)
+from app.notifications.clinic_bot import ClinicBotBridge
 from app.pipeline.metrics import MetricsSink
 from app.pipeline.orchestrator import VoiceSession
 from app.settings import Settings, get_settings
@@ -64,22 +72,29 @@ def _build_tts(
 def _validate_startup(settings: Settings) -> None:
     """Fail fast when the configured store is missing what it needs.
 
-    No network calls are made here; only local file existence is checked.
+    No network calls are made here; only local file existence is checked, and
+    inline ``GOOGLE_CREDENTIALS_JSON`` replaces the file on Railway.
     """
     if settings.booking_store == "google":
         if not settings.google_sheet_id:
             raise ConfigError(
                 "GOOGLE_SHEET_ID must be set when BOOKING_STORE=google"
             )
-        if not settings.google_service_account_file.exists():
-            raise ConfigError(
-                f"service account file not found: {settings.google_service_account_file}"
-            )
+        integration = IntegrationSettings()
+        if not integration.GOOGLE_CREDENTIALS_JSON.strip():
+            if not settings.google_service_account_file.exists():
+                raise ConfigError(
+                    f"service account file not found: {settings.google_service_account_file}"
+                )
 
 
 def _configure_logging(settings: Settings) -> None:
     root = logging.getLogger()
     root.setLevel(getattr(logging, str(settings.log_level).upper(), logging.INFO))
+    try:
+        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
     if not any(
         isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler)
         for h in root.handlers
@@ -103,6 +118,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     _validate_startup(settings)
     _configure_logging(settings)
     metrics = MetricsSink(settings.latency_log_path)
+    integration = IntegrationSettings()
+    clinic_bot_bridge = ClinicBotBridge(
+        base_url=integration.CLINIC_BOT_URL,
+        internal_api_key=integration.INTERNAL_API_KEY,
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> Any:
@@ -116,6 +136,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if filler_path(STATIC_AUDIO_DIR, filler_id, BROWSER_OUTPUT).exists():
                 app.state.fillers.load([filler_id])
         yield
+        bridge = getattr(app.state, "clinic_bot_bridge", None)
+        if bridge is not None:
+            await bridge.drain()
         store = getattr(app.state, "store", None)
         if store is not None:
             await store.aclose()
@@ -128,6 +151,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = settings
     app.state.cfg = cfg
     app.state.metrics = metrics
+    app.state.clinic_bot_bridge = clinic_bot_bridge
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
@@ -178,6 +202,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             executor,
             state.cfg,
             SystemClock(ZoneInfo(CLINIC_TZ)),
+            clinic_bot_bridge=state.clinic_bot_bridge,
         )
         transport = BrowserWebSocketTransport(
             websocket,
@@ -202,6 +227,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             metrics=state.metrics,
             session_id=session_id,
             max_session_s=state.settings.max_session_seconds,
+            clinic_bot_bridge=state.clinic_bot_bridge,
         )
         try:
             await session.run()
@@ -221,3 +247,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
 
 app = create_app()
+
+
+if __name__ == "__main__":
+    uvicorn.run(
+        app,
+        host="0.0.0.0",
+        port=int(os.getenv("PORT", "8000")),
+    )

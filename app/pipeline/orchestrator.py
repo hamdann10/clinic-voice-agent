@@ -18,6 +18,7 @@ from app.brain.receptionist import (
     ReceptionistBrain,
 )
 from app.config import ClinicConfig
+from app.notifications.clinic_bot import ClinicBotBridge
 from app.pipeline.metrics import MetricsSink, TurnMetrics
 from app.speech.audio_format import AudioFormat
 from app.speech.filler import FillerBank
@@ -127,6 +128,7 @@ class VoiceSession:
         metrics: MetricsSink,
         session_id: str,
         max_session_s: int,
+        clinic_bot_bridge: ClinicBotBridge | None = None,
     ) -> None:
         self.transport = transport
         self._stt_factory = stt_factory
@@ -137,6 +139,10 @@ class VoiceSession:
         self.metrics_sink = metrics
         self.session_id = session_id
         self.max_session_s = max_session_s
+        self._clinic_bot_bridge = clinic_bot_bridge
+        self._user_turns = 0
+        self._booking_succeeded = False
+        self._unbooked_reported = False
 
         self.turn_id: int = 0
         self.caller_phone: str | None = None
@@ -165,6 +171,12 @@ class VoiceSession:
 
     # ---- public API ----------------------------------------------------
     async def run(self) -> None:
+        try:
+            await self._run_session()
+        finally:
+            await self._report_unbooked_call()
+
+    async def _run_session(self) -> None:
         await self.transport.accept()
         self.caller_phone = getattr(self.transport, "caller_phone", None)
         await self.transport.send_event(
@@ -346,6 +358,7 @@ class VoiceSession:
 
     # ---- turns ---------------------------------------------------------
     async def _start_turn(self, user_text: str) -> None:
+        self._user_turns += 1
         self.turn_id += 1
         turn_id = self.turn_id
         self._playback_events[turn_id] = asyncio.Event()
@@ -435,6 +448,8 @@ class VoiceSession:
                                 turn_id, self.fillers.get("booking")
                             )
                 elif isinstance(event, BrainToolFinished):
+                    if event.name == "book_appointment" and event.result.get("ok"):
+                        self._booking_succeeded = True
                     metrics.t_tool_end = time.perf_counter()
                     metrics.tool_ms_total += max(0.0, event.duration_ms)
                     await self.transport.send_event(
@@ -623,6 +638,27 @@ class VoiceSession:
             await task
         except asyncio.CancelledError:
             pass
+
+    async def _report_unbooked_call(self) -> None:
+        """Report a real conversation that ended without a booking, once."""
+        if self._unbooked_reported:
+            return
+        self._unbooked_reported = True
+        if self._user_turns < 1:
+            return
+        bridge = self._clinic_bot_bridge
+        if bridge is None:
+            return
+        state = self._conversation_state
+        if self._booking_succeeded:
+            return
+        if state is not None and state.booking_succeeded:
+            return
+        phone = self.caller_phone or (state.caller_phone if state else None)
+        if not phone:
+            return
+        logger.info("clinic_bot_unbooked_scheduled session_id=%s", self.session_id)
+        bridge.fire_unbooked_call(phone=phone)
 
     async def _reconnect_stt(self) -> bool:
         old = self._stt_client

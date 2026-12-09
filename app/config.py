@@ -10,11 +10,45 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic_settings import BaseSettings, SettingsConfigDict
 from zoneinfo import ZoneInfo
 
 
 class ConfigError(Exception):
     ...
+
+
+class IntegrationSettings(BaseSettings):
+    """Optional Railway integration settings with safe, never-raising defaults.
+
+    Blank values simply disable the corresponding integration; they are not a
+    configuration error. Google credentials may be supplied inline through
+    ``GOOGLE_CREDENTIALS_JSON`` so Railway deployments do not need a file.
+    """
+
+    model_config = SettingsConfigDict(
+        env_file=".env", env_file_encoding="utf-8", extra="ignore"
+    )
+
+    CLINIC_BOT_URL: str = ""
+    INTERNAL_API_KEY: str = ""
+    GOOGLE_CREDENTIALS_JSON: str = ""
+
+    @property
+    def clinic_bot_url(self) -> str:
+        return self.CLINIC_BOT_URL.strip()
+
+    @property
+    def internal_api_key(self) -> str:
+        return self.INTERNAL_API_KEY.strip()
+
+    @property
+    def google_credentials_json(self) -> str:
+        return self.GOOGLE_CREDENTIALS_JSON.strip()
+
+    @property
+    def clinic_bot_enabled(self) -> bool:
+        return bool(self.clinic_bot_url and self.internal_api_key)
 
 
 Weekday = Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]

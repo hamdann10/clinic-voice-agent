@@ -36,7 +36,13 @@ from app.brain.receptionist import (
 )
 from app.brain.tools import ToolExecutor
 from app.clock import SystemClock
-from app.config import ClinicConfig, ConfigError, load_clinic_config
+from app.config import (
+    ClinicConfig,
+    ConfigError,
+    IntegrationSettings,
+    load_clinic_config,
+)
+from app.notifications.clinic_bot import ClinicBotBridge
 from app.settings import Settings
 
 DEFAULT_CALLER_PHONE = "+919876543210"
@@ -66,6 +72,15 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "booking store to use; memory (default) keeps test turns out of "
             "Google Calendar/Sheets"
+        ),
+    )
+    parser.add_argument(
+        "--notify-bridge",
+        action="store_true",
+        default=False,
+        help=(
+            "send booking/unbooked notifications to Clinic-Bot (default: off "
+            "so local prompt testing never pollutes Railway stats)"
         ),
     )
     return parser
@@ -153,7 +168,20 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
     store = build_booking_store(settings, cfg, clock)
     session_id = uuid.uuid4().hex[:12]
     tools = ToolExecutor(store, cfg, clock, session_id)
-    brain = ReceptionistBrain(GroqLLMClient(settings), tools, cfg, clock)
+    bridge: ClinicBotBridge | None = None
+    if getattr(args, "notify_bridge", False):
+        integration = IntegrationSettings()
+        bridge = ClinicBotBridge(
+            base_url=integration.CLINIC_BOT_URL,
+            internal_api_key=integration.INTERNAL_API_KEY,
+        )
+    brain = ReceptionistBrain(
+        GroqLLMClient(settings),
+        tools,
+        cfg,
+        clock,
+        clinic_bot_bridge=bridge,
+    )
     # Mirrors BrowserWebSocketTransport: blank caller IDs become None.
     caller_phone = (args.caller_phone or "").strip() or None
     state = ConversationState(
@@ -185,6 +213,8 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
                 break
         return 0
     finally:
+        if bridge is not None:
+            await bridge.drain()
         await store.aclose()
 
 
