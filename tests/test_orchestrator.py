@@ -778,7 +778,6 @@ async def test_end_call_hangup_falls_back_without_playback_done(
     tmp_path, cfg, monkeypatch
 ):
     monkeypatch.setattr(VoiceSession, "HANGUP_PLAYBACK_MIN_S", 0.2)
-    monkeypatch.setattr(VoiceSession, "HANGUP_PLAYBACK_MAX_S", 0.2)
     monkeypatch.setattr(VoiceSession, "HANGUP_PLAYBACK_PAD_S", 0.0)
 
     transport = FakeTransport()
@@ -797,6 +796,140 @@ async def test_end_call_hangup_falls_back_without_playback_done(
     assert not any(isinstance(e, ServerError) for e in transport.sent_events)
 
     await asyncio.wait_for(run_task, timeout=2.0)
+
+
+async def test_end_call_without_text_speaks_farewell_then_hangs_up(
+    tmp_path, cfg
+):
+    transport = FakeTransport()
+    stt = FakeSTT([STTFinal(utterance_idx=0, text="ഇല്ല, നന്ദി")])
+    tts = FakeTTS([VoiceSession.FAREWELL_TEXT])
+    brain = ScriptedBrain(
+        [
+            [
+                BrainToolStarted(
+                    name="end_call", arguments={"reason": "completed"}
+                ),
+                BrainToolFinished(
+                    name="end_call",
+                    result={"ok": True, "call_ended": True},
+                    duration_ms=0.0,
+                ),
+                BrainHangupRequested(reason="completed"),
+                BrainTurnComplete(
+                    spoken_text="", llm_first_token_ms=0.05, fallback_used=False
+                ),
+            ]
+        ]
+    )
+    metrics = MetricsSink(tmp_path / "metrics.jsonl")
+    session = build_session(transport, stt, tts, brain, metrics, cfg)
+
+    run_task = asyncio.create_task(session.run())
+
+    transcript_ok = await wait_until(
+        lambda: any(
+            isinstance(e, ServerTranscript)
+            and e.final
+            and e.role == "assistant"
+            and e.turn_id == 1
+            and e.text == VoiceSession.FAREWELL_TEXT
+            for e in transport.sent_events
+        )
+    )
+    assert transcript_ok
+
+    audio_done = await wait_until(
+        lambda: any(
+            isinstance(e, ServerAudioEnd) and e.turn_id == 1
+            for e in transport.sent_events
+        )
+    )
+    assert audio_done
+    farewell_frames = [
+        frame
+        for frame in transport.sent_frames
+        if frame[0] == 1 and frame[1][0] == 0x40
+    ]
+    assert farewell_frames
+    await asyncio.sleep(0.1)
+    assert not any(isinstance(e, ServerHangup) for e in transport.sent_events)
+    assert not transport.closed
+
+    transport.incoming_queue.put_nowait(
+        ClientPlaybackDone(type="playback_done", turn_id=1)
+    )
+    closed = await wait_until(lambda: transport.closed)
+    assert closed
+    assert transport.close_reason == "completed"
+    hangups = [e for e in transport.sent_events if isinstance(e, ServerHangup)]
+    assert [e.reason for e in hangups] == ["completed"]
+    assert not any(isinstance(e, ServerError) for e in transport.sent_events)
+
+    assistant_texts = [
+        e.text
+        for e in transport.sent_events
+        if isinstance(e, ServerTranscript)
+        and e.final
+        and e.role == "assistant"
+    ]
+    assert assistant_texts == [VoiceSession.FAREWELL_TEXT]
+
+    await asyncio.wait_for(run_task, timeout=2.0)
+
+
+# ---- pacing: first-clause flush + filler rotation ------------------------
+
+
+def test_first_clause_splits_on_comma_only_when_eager():
+    text = "one two three four five six, seven, eight"
+
+    assert _drain_sentences(text) == ([], text)
+    assert _drain_sentences(text, eager=True) == (
+        ["one two three four five six"],
+        "seven, eight",
+    )
+    assert _drain_sentences("hello, world", eager=True) == (
+        [],
+        "hello, world",
+    )
+
+
+def test_ellipsis_is_a_sentence_boundary():
+    assert _drain_sentences("ആഹ്, ഒരു സെക്കന്റ്... ശരി") == (
+        ["ആഹ്, ഒരു സെക്കന്റ്..."],
+        "ശരി",
+    )
+
+
+def test_checking_fillers_rotate_without_repeating(tmp_path, cfg):
+    transport = FakeTransport()
+    session = build_session(
+        transport,
+        FakeSTT(),
+        FakeTTS(),
+        ScriptedBrain([]),
+        MetricsSink(tmp_path / "metrics.jsonl"),
+        cfg,
+    )
+    session.fillers = FakeFillerBank(
+        {
+            "checking": b"\x00",
+            **{
+                f"checking_{index}": bytes([0x10 + index])
+                for index in range(1, 6)
+            },
+        }
+    )
+
+    picks = [session._next_checking_clip() for _ in range(6)]
+
+    assert all(a != b for a, b in zip(picks, picks[1:]))
+    assert picks[0] == picks[5]
+    assert set(picks[:5]) == {
+        bytes([0x10 + index]) for index in range(1, 6)
+    }
+
 
 
 # ---- brain-level invariants (redaction + end_call) ------------------------

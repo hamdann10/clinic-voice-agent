@@ -20,10 +20,11 @@ from app.config import ClinicConfig, ConfigError, load_clinic_config
 from app.pipeline.metrics import MetricsSink
 from app.pipeline.orchestrator import VoiceSession
 from app.settings import Settings, get_settings
-from app.speech.audio_format import BROWSER_OUTPUT
+from app.speech.audio_format import BROWSER_OUTPUT, AudioFormat
 from app.speech.filler import FillerBank, filler_path
 from app.speech.stt_sarvam import SarvamSTTClient
-from app.speech.tts_sarvam import SarvamTTSClient
+from app.speech.tts_elevenlabs import ElevenLabsTTSClient
+from app.speech.tts_sarvam import SarvamTTSClient, TTSClient
 from app.transport.base import TransportClosed
 from app.transport.browser_ws import BrowserWebSocketTransport
 
@@ -31,8 +32,33 @@ STATIC_DIR = Path("static")
 STATIC_AUDIO_DIR = Path("static") / "audio"
 LOG_FILE = Path("logs/app.log")
 CLINIC_TZ = "Asia/Kolkata"
+# Keep in sync with VoiceSession.CHECKING_CLIP_IDS: extra pre-cached
+# "let me check" clips are optional so the app still boots without them.
+CHECKING_FILLER_IDS = [f"checking_{index}" for index in range(1, 6)]
 
 logger = logging.getLogger(__name__)
+
+
+def _build_tts(
+    settings: Settings, cfg: ClinicConfig, fmt: AudioFormat
+) -> TTSClient:
+    """Pick the TTS vendor from ``TTS_PROVIDER``; only ``.env`` needs to change."""
+    if settings.tts_provider == "elevenlabs":
+        api_key = settings.elevenlabs_api_key
+        if api_key is None:
+            raise ConfigError(
+                "ELEVENLABS_API_KEY must be set when TTS_PROVIDER=elevenlabs"
+            )
+        return ElevenLabsTTSClient(
+            api_key.get_secret_value(),
+            cfg,
+            fmt,
+            voice_id=settings.elevenlabs_voice_id,
+            model_id=settings.elevenlabs_model_id,
+        )
+    return SarvamTTSClient(
+        settings.sarvam_api_key.get_secret_value(), cfg, fmt
+    )
 
 
 def _validate_startup(settings: Settings) -> None:
@@ -86,6 +112,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         app.state.fillers = FillerBank(STATIC_AUDIO_DIR, BROWSER_OUTPUT)
         app.state.fillers.load([filler.id for filler in cfg.fillers])
+        for filler_id in CHECKING_FILLER_IDS:
+            if filler_path(STATIC_AUDIO_DIR, filler_id, BROWSER_OUTPUT).exists():
+                app.state.fillers.load([filler_id])
         yield
         store = getattr(app.state, "store", None)
         if store is not None:
@@ -164,10 +193,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 state.cfg,
                 fmt,
             ),
-            tts_factory=lambda fmt: SarvamTTSClient(
-                state.settings.sarvam_api_key.get_secret_value(),
-                state.cfg,
-                fmt,
+            tts_factory=lambda fmt: _build_tts(
+                state.settings, state.cfg, fmt
             ),
             brain=brain,
             fillers=state.fillers,

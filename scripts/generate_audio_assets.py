@@ -3,9 +3,11 @@
 Usage:
     python -m scripts.generate_audio_assets [--fixtures] [--force]
 
-Filler files are written to ``static/audio/filler_<id>_linear16_24000.wav``.
-``--fixtures`` additionally writes the two 16 kHz WAVs used by the STT CLI and
-the WebSocket probe.
+Clips are rendered with whatever ``TTS_PROVIDER`` is configured, so the cached
+greeting, ``tech_error`` and filler clips use exactly the same voice as live
+replies. Filler files are written to
+``static/audio/filler_<id>_linear16_24000.wav``. ``--fixtures`` additionally
+writes the two 16 kHz WAVs used by the STT CLI and the WebSocket probe.
 """
 
 from __future__ import annotations
@@ -20,6 +22,12 @@ from pathlib import Path
 from app.config import ConfigError, load_clinic_config
 from app.settings import Settings
 from app.speech.audio_format import AudioFormat, strip_wav_header, write_wav_pcm
+from app.speech.tts_elevenlabs import (
+    VOICE_SIMILARITY_BOOST,
+    VOICE_STABILITY,
+    VOICE_STYLE,
+    synthesize_elevenlabs_pcm,
+)
 from app.speech.tts_sarvam import (
     TTSError,
     TTS_SAMPLE_RATE,
@@ -28,6 +36,17 @@ from app.speech.tts_sarvam import (
 
 FILLER_AUDIO_DIR = Path("static/audio")
 FILLER_SAMPLE_RATE = TTS_SAMPLE_RATE
+
+# Extra "let me check" clips rotated by the pipeline so tool waits sound
+# crisp, not breathy. Ids must stay in sync with
+# VoiceSession.CHECKING_CLIP_IDS.
+CHECKING_FILLERS: tuple[tuple[str, str], ...] = (
+    ("checking_1", "ശരി, ഒരു സെക്കന്റ് നോക്കട്ടെ."),
+    ("checking_2", "ഒരു നിമിഷം, ചെക്ക് ചെയ്യാം."),
+    ("checking_3", "ഓക്കെ, ഒന്ന് നോക്കട്ടെ."),
+    ("checking_4", "ശരി, ഇപ്പോൾ നോക്കി പറയാം."),
+    ("checking_5", "ഓക്കെ, ഇപ്പോൾ നോക്കാം."),
+)
 
 FIXTURES: tuple[tuple[Path, str, int], ...] = (
     (
@@ -46,7 +65,10 @@ FIXTURES: tuple[tuple[Path, str, int], ...] = (
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="generate_audio_assets",
-        description="Generate filler and fixture WAVs via Sarvam REST TTS.",
+        description=(
+            "Generate filler and fixture WAVs via the configured "
+            "TTS_PROVIDER (sarvam or elevenlabs)."
+        ),
     )
     parser.add_argument(
         "--fixtures",
@@ -61,6 +83,33 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+async def _synthesize_pcm(
+    settings: Settings, cfg, text: str, sample_rate: int
+) -> bytes:
+    """Render one clip with the configured provider; returns raw PCM16."""
+    if settings.tts_provider == "elevenlabs":
+        api_key = settings.elevenlabs_api_key
+        if api_key is None:
+            raise TTSError("elevenlabs_api_key_missing")
+        # Steady clinic voice: high stability, no stylistic exaggeration, so
+        # cached clips match the calm live turns exactly.
+        return await synthesize_elevenlabs_pcm(
+            api_key.get_secret_value(),
+            text,
+            settings.elevenlabs_voice_id,
+            settings.elevenlabs_model_id,
+            sample_rate=sample_rate,
+            speed=cfg.speech.tts_pace,
+            stability=VOICE_STABILITY,
+            similarity_boost=VOICE_SIMILARITY_BOOST,
+            style=VOICE_STYLE,
+        )
+    wav = await synthesize_rest_wav(
+        settings.sarvam_api_key.get_secret_value(), text, cfg, sample_rate
+    )
+    return strip_wav_header(wav)
+
+
 async def _generate(
     settings: Settings,
     cfg,
@@ -68,7 +117,6 @@ async def _generate(
     force: bool,
     fixtures: bool,
 ) -> int:
-    api_key = settings.sarvam_api_key.get_secret_value()
     jobs: list[tuple[Path, str, int]] = [
         (
             FILLER_AUDIO_DIR
@@ -78,6 +126,15 @@ async def _generate(
         )
         for filler in cfg.fillers
     ]
+    jobs.extend(
+        (
+            FILLER_AUDIO_DIR
+            / f"filler_{filler_id}_linear16_{FILLER_SAMPLE_RATE}.wav",
+            text,
+            FILLER_SAMPLE_RATE,
+        )
+        for filler_id, text in CHECKING_FILLERS
+    )
     if fixtures:
         jobs.extend(FIXTURES)
 
@@ -85,13 +142,11 @@ async def _generate(
         if path.exists() and not force:
             print(f"SKIP {path}")
             continue
-        wav = await synthesize_rest_wav(
-            api_key, text, cfg, sample_rate
-        )
-        pcm = strip_wav_header(wav)
+        pcm = await _synthesize_pcm(settings, cfg, text, sample_rate)
         fmt = AudioFormat(encoding="linear16", sample_rate=sample_rate)
         write_wav_pcm(path, pcm, fmt)
         print(f"WROTE {path} {fmt.duration_ms(len(pcm)):.1f}ms")
+    print(f"PROVIDER {settings.tts_provider}")
     return 0
 
 

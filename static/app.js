@@ -10,6 +10,7 @@
   const DUCK_BATCHES = 3;
   const DUCK_GAIN = 0.2;
   const DUCK_RESTORE_MS = 800;
+  const HANGUP_DRAIN_MS = 5000;
 
   const DEMO_CALLER_PHONE = "+919876543210";
   const CALLER_PHONE = (() => {
@@ -63,6 +64,8 @@
   let duckTimer = null;
   let stopRequested = false;
   let fatalError = false;
+  let hangupPending = false;
+  let hangupTimer = null;
 
   window.__voiceAgent = { version: VERSION, state: "idle" };
 
@@ -166,9 +169,15 @@
       const turnId = pendingPlaybackTurn;
       pendingPlaybackTurn = null;
       finishPlayback(turnId);
+      if (hangupPending) {
+        finishHangup();
+      }
       return;
     }
     drainedTurnId = playingTurnId;
+    if (hangupPending) {
+      finishHangup();
+    }
   }
 
   function finishPlayback(turnId) {
@@ -263,6 +272,30 @@
 
   function onServerHangup(event) {
     // A normal "we are done" close: no error banner, just stop cleanly.
+    window.__voiceAgent.lastHangup =
+      event && event.reason ? event.reason : "completed";
+    hangupPending = true;
+    if (pendingPlaybackTurn !== null) {
+      // pcm-player still holds buffered goodbye audio: let it drain first so
+      // the last words are never clipped, guarded by a short safety timeout.
+      if (hangupTimer !== null) {
+        clearTimeout(hangupTimer);
+      }
+      hangupTimer = setTimeout(finishHangup, HANGUP_DRAIN_MS);
+      return;
+    }
+    finishHangup();
+  }
+
+  function finishHangup() {
+    if (!hangupPending) {
+      return;
+    }
+    hangupPending = false;
+    if (hangupTimer !== null) {
+      clearTimeout(hangupTimer);
+      hangupTimer = null;
+    }
     stopRequested = true;
     pendingPlaybackTurn = null;
     drainedTurnId = null;
@@ -285,8 +318,6 @@
     startBtn.disabled = false;
     stopBtn.disabled = true;
     setState("idle");
-    window.__voiceAgent.lastHangup =
-      event && event.reason ? event.reason : "completed";
   }
 
   function handleServerEvent(event) {
@@ -364,6 +395,11 @@
 
   function onSocketClose() {
     ws = null;
+    hangupPending = false;
+    if (hangupTimer !== null) {
+      clearTimeout(hangupTimer);
+      hangupTimer = null;
+    }
     stopBtn.disabled = true;
     startBtn.disabled = false;
     ducked = false;
@@ -393,6 +429,11 @@
     stopRequested = false;
     pendingPlaybackTurn = null;
     drainedTurnId = null;
+    hangupPending = false;
+    if (hangupTimer !== null) {
+      clearTimeout(hangupTimer);
+      hangupTimer = null;
+    }
     currentTurnId = 0;
     playingTurnId = 0;
     stopBtn.disabled = true;
@@ -487,6 +528,11 @@
     }
     pendingPlaybackTurn = null;
     drainedTurnId = null;
+    hangupPending = false;
+    if (hangupTimer !== null) {
+      clearTimeout(hangupTimer);
+      hangupTimer = null;
+    }
     if (duckTimer !== null) {
       clearTimeout(duckTimer);
       duckTimer = null;

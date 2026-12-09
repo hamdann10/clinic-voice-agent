@@ -38,6 +38,19 @@ CALLBACK_INSTRUCTION = (
     "their phone number."
 )
 
+CONVERSATIONAL_STYLE = (
+    "SPEAKING STYLE: Sound like a calm, efficient front-desk receptionist at a "
+    "real clinic. Reply in 1-2 short spoken sentences, about 6-15 words total. "
+    "Use everyday Kerala Malayalam in Malayalam script and keep clinic words "
+    "like doctor, slot, appointment in English. Open with a crisp, polite "
+    "transition such as ശരി, or ഓക്കെ, and go straight to the point. Never use "
+    "sigh-like or breathy vocal interjections (ആഹ്, ഓഹ്, മ്മ്) and never trail "
+    "off with ellipses. When offering slots, ask ഏത് സമയമാണ് സൗകര്യം? (not "
+    "വരാനാണ് ഇഷ്ടം?). Never perform dramatic or artificial emotion: no "
+    "അയ്യോ-style exclamations, and no exaggerated sympathy such as അയ്യോ, "
+    "പനിയാണോ? Stay practical, calm and warm."
+)
+
 CALL_ENDING_RULES = (
     "CALL CLOSING: Never read out a booking ID, reference code, UUID, or any "
     "long code to the caller, even if a tool result contains one. After a "
@@ -287,6 +300,7 @@ class ReceptionistBrain:
                     ),
                 }
             )
+        turn_notes.append({"role": "system", "content": CONVERSATIONAL_STYLE})
         turn_notes.append({"role": "system", "content": CALL_ENDING_RULES})
 
         system_msg = {

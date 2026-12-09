@@ -2,7 +2,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -17,6 +17,10 @@ class Settings(BaseSettings):
     sarvam_temperature: float = Field(0.3, ge=0.0, le=1.0)
     sarvam_reasoning_effort: Literal["low", "medium", "high"] = "low"
     sarvam_timeout_s: float = 10.0
+    tts_provider: Literal["sarvam", "elevenlabs"] = "sarvam"
+    elevenlabs_api_key: SecretStr | None = None
+    elevenlabs_voice_id: str = ""
+    elevenlabs_model_id: str = "eleven_v4_turbo"
     groq_api_key: SecretStr
     groq_model: str = "openai/gpt-oss-120b"
     groq_fallback_model: str = "openai/gpt-oss-20b"
@@ -35,6 +39,23 @@ class Settings(BaseSettings):
     latency_log_path: Path = Path("logs/latency.jsonl")
     sheets_failed_log_path: Path = Path("logs/sheets_failed.jsonl")
     max_session_seconds: int = 900
+
+    @model_validator(mode="after")
+    def _check_tts_provider(self) -> "Settings":
+        if self.tts_provider != "elevenlabs":
+            return self
+        if (
+            self.elevenlabs_api_key is None
+            or not self.elevenlabs_api_key.get_secret_value().strip()
+        ):
+            raise ValueError(
+                "ELEVENLABS_API_KEY must be set when TTS_PROVIDER=elevenlabs"
+            )
+        if not self.elevenlabs_voice_id.strip():
+            raise ValueError(
+                "ELEVENLABS_VOICE_ID must be set when TTS_PROVIDER=elevenlabs"
+            )
+        return self
 
 
 @lru_cache(maxsize=1)
