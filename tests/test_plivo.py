@@ -6,7 +6,7 @@ import asyncio
 
 import pytest
 from fastapi.testclient import TestClient
-from starlette.websockets import WebSocketState
+from starlette.websockets import WebSocketDisconnect, WebSocketState
 
 import app.main as main_module
 from app.main import create_app
@@ -32,8 +32,11 @@ class FakePlivoSocket:
         self.incoming: asyncio.Queue[dict] = asyncio.Queue()
         self.sent: list[dict] = []
         self.closed: tuple[int, str] | None = None
+        self.raise_disconnect = False
 
     async def receive(self) -> dict:
+        if self.raise_disconnect:
+            raise WebSocketDisconnect(code=1006)
         return await self.incoming.get()
 
     async def send_json(self, payload: dict) -> None:
@@ -47,6 +50,9 @@ class FakePlivoSocket:
         self.incoming.put_nowait(
             {"type": "websocket.receive", "text": json.dumps(payload)}
         )
+
+    def feed_disconnect(self, code: int = 1000) -> None:
+        self.incoming.put_nowait({"type": "websocket.disconnect", "code": code})
 
 
 def _new_socket(query: dict[str, str] | None = None) -> FakePlivoSocket:
@@ -212,13 +218,37 @@ async def test_transport_sends_16k_play_audio_and_clear():
     assert len(socket.sent) == 1
     frame = socket.sent[0]
     assert frame["event"] == "playAudio"
+    assert frame["streamId"] == "stream-1"
     assert frame["media"]["contentType"] == "audio/x-l16"
-    assert frame["media"]["sampleRate"] == "16000"
+    assert frame["media"]["sampleRate"] == 16000
     out_pcm = base64.b64decode(frame["media"]["payload"])
     assert len(out_pcm) == 3200
 
     await transport.clear_playback(turn_id=3)
-    assert socket.sent[-1] == {"event": "clearAudio"}
+    assert socket.sent[-1] == {
+        "event": "clearAudio",
+        "streamId": "stream-1",
+    }
+
+
+async def test_transport_treats_websocket_disconnect_as_end_of_call():
+    socket = _new_socket()
+    transport = PlivoMediaTransport(socket, start=_start())
+    socket.raise_disconnect = True
+
+    with pytest.raises(TransportClosed):
+        async for _chunk in transport.incoming():
+            pass
+
+
+async def test_transport_treats_disconnect_frame_as_end_of_call():
+    socket = _new_socket()
+    transport = PlivoMediaTransport(socket, start=_start())
+    socket.feed_disconnect(code=1001)
+
+    with pytest.raises(TransportClosed):
+        async for _chunk in transport.incoming():
+            pass
 
 
 class _RecordingSession:

@@ -23,7 +23,11 @@ from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Mapping
 from xml.sax.saxutils import escape
 
-from starlette.websockets import WebSocket, WebSocketState
+from starlette.websockets import (
+    WebSocket,
+    WebSocketDisconnect,
+    WebSocketState,
+)
 
 from app.booking.clinic_bot_store import normalize_indian_phone
 from app.speech.audio_format import BROWSER_INPUT, BROWSER_OUTPUT
@@ -216,6 +220,8 @@ async def wait_for_plivo_start(
             )
         except asyncio.TimeoutError as exc:
             raise TransportClosed("plivo_start_timeout") from exc
+        except WebSocketDisconnect as exc:
+            raise TransportClosed("disconnected") from exc
         if message.get("type") == "websocket.disconnect":
             raise TransportClosed("disconnected")
         text = message.get("text")
@@ -245,8 +251,13 @@ class PlivoMediaTransport(AudioTransport):
         self._downsampler = _Downsampler24kTo16k()
         self._closed = False
         self.caller_phone = start.caller_phone if start else None
-        self.stream_id = start.stream_id if start else ""
+        self._stream_id = start.stream_id if start else ""
         self.call_id = start.call_id if start else ""
+
+    @property
+    def stream_id(self) -> str:
+        """Vobiz/Plivo stream ID echoed on every outbound frame."""
+        return self._stream_id
 
     # ---- low-level sends --------------------------------------------------
     async def _send_json(self, payload: dict[str, Any]) -> None:
@@ -267,7 +278,7 @@ class PlivoMediaTransport(AudioTransport):
         if self._start is None:
             self._start = await wait_for_plivo_start(self._websocket)
             self.caller_phone = self._start.caller_phone
-            self.stream_id = self._start.stream_id
+            self._stream_id = self._start.stream_id
             self.call_id = self._start.call_id
 
     def _remember_start(self, payload: Mapping[str, Any]) -> None:
@@ -276,13 +287,27 @@ class PlivoMediaTransport(AudioTransport):
         if not self._start:
             self._start = start
             self.caller_phone = start.caller_phone
-            self.stream_id = start.stream_id
+            self._stream_id = start.stream_id
             self.call_id = start.call_id
 
     async def incoming(self) -> AsyncIterator[bytes | ClientEvent]:
         while True:
-            message = await self._websocket.receive()
+            try:
+                message = await self._websocket.receive()
+            except WebSocketDisconnect as exc:
+                # Vobiz/Plivo may close the socket without a stop JSON frame.
+                logger.info(
+                    "plivo_socket_closed call_id=%s code=%s",
+                    _ascii(self.call_id),
+                    exc.code,
+                )
+                raise TransportClosed("disconnected") from exc
             if message.get("type") == "websocket.disconnect":
+                logger.info(
+                    "plivo_socket_closed call_id=%s code=%s",
+                    _ascii(self.call_id),
+                    message.get("code", 1000),
+                )
                 raise TransportClosed("disconnected")
             text = message.get("text")
             if not text:
@@ -328,21 +353,24 @@ class PlivoMediaTransport(AudioTransport):
         await self._send_json(
             {
                 "event": "playAudio",
+                "streamId": self._stream_id,
                 "media": {
                     "contentType": PLIVO_CONTENT_TYPE,
-                    "sampleRate": str(PLIVO_SAMPLE_RATE),
+                    "sampleRate": PLIVO_SAMPLE_RATE,
                     "payload": base64.b64encode(pcm16k).decode("ascii"),
                 },
             }
         )
 
     async def send_event(self, event: ServerEvent) -> None:
-        """Plivo has no control-event channel; state lives in the call itself."""
+        """Plivo/Vobiz has no control-event channel; state lives in the call."""
         return
 
     async def clear_playback(self, turn_id: int) -> None:
-        """Barge-in: ask Plivo to drop audio already buffered for playback."""
-        await self._send_json({"event": "clearAudio"})
+        """Barge-in: ask Vobiz/Plivo to drop audio already buffered."""
+        await self._send_json(
+            {"event": "clearAudio", "streamId": self._stream_id}
+        )
 
     async def close(self, code: int = 1000, reason: str = "") -> None:
         if self._closed and self._websocket.application_state == (
