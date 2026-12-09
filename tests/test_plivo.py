@@ -141,6 +141,27 @@ def test_answer_endpoint_accepts_get_query_params(settings_memory):
     assert "call_uuid=get-1" in response.text
 
 
+def test_answer_endpoint_outbound_uses_to_number(settings_memory):
+    app = create_app(settings_memory)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/telephony/plivo/answer",
+            data={
+                "Direction": "Outbound",
+                "From": "+91 90000 00001",
+                "To": "+91 98765 43210",
+                "CallUUID": "out-1",
+            },
+            headers={"host": PUBLIC_HOST},
+        )
+
+    assert response.status_code == 200
+    assert "caller=919876543210" in response.text
+    assert "caller=919000000001" not in response.text
+    assert "call_uuid=out-1" in response.text
+
+
 def test_resample_24k_to_16k_preserves_duration_and_level():
     pcm24 = array("h", [1000] * 2400).tobytes()  # 100 ms at 24 kHz
 

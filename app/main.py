@@ -326,13 +326,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def plivo_answer(request: Request) -> Response:
         """Return Plivo XML that streams the call audio to our WebSocket.
 
-        Plivo sends ``From``/``To``/``CallUUID`` as form fields. The caller is
-        normalized to the ``91XXXXXXXXXX`` form used by the booking store and
-        passed on the stream URL; the XML builder escapes ``&`` to ``&amp;``.
+        Plivo sends ``From``/``To``/``Direction``/``CallUUID`` as form fields.
+        For inbound calls the patient is ``From``; for outbound demo calls the
+        patient is the dialed ``To`` number. Either way the number is
+        normalized to ``91XXXXXXXXXX`` and passed on the stream URL; the XML
+        builder escapes ``&`` to ``&amp;``.
         """
         params = await _plivo_answer_params(request)
+        direction = (
+            params.get("Direction") or params.get("direction") or ""
+        ).strip().casefold()
+        phone_key = "To" if direction == "outbound" else "From"
         caller = normalize_indian_phone(
-            params.get("From") or params.get("from") or ""
+            params.get(phone_key) or params.get(phone_key.lower()) or ""
         )
         call_uuid = (params.get("CallUUID") or params.get("call_uuid") or "").strip()
         host = (request.headers.get("host") or "").strip()
@@ -344,8 +350,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             f"&call_uuid={quote(call_uuid, safe='')}"
         )
         logger.info(
-            "plivo_answer call_uuid=%s caller_present=%s",
+            "plivo_answer call_uuid=%s direction=%s caller_present=%s",
             _ascii_log(call_uuid),
+            _ascii_log(direction or "inbound"),
             str(bool(caller)).lower(),
         )
         return Response(
