@@ -4,17 +4,17 @@ import os
 import sys
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, quote, urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import uvicorn
-from fastapi import FastAPI, WebSocket
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, Request, WebSocket
+from fastapi.responses import JSONResponse, Response
 from starlette.staticfiles import StaticFiles
 
 from app import __version__
-from app.booking.clinic_bot_store import ClinicBotStore
+from app.booking.clinic_bot_store import ClinicBotStore, normalize_indian_phone
 from app.booking.memory_store import InMemoryBookingStore
 from app.brain.llm import GroqLLMClient
 from app.brain.receptionist import ReceptionistBrain
@@ -34,6 +34,11 @@ from app.speech.filler import FillerBank, filler_path
 from app.speech.stt_sarvam import SarvamSTTClient
 from app.speech.tts_elevenlabs import ElevenLabsTTSClient
 from app.speech.tts_sarvam import SarvamTTSClient, TTSClient
+from app.telephony.plivo import (
+    PlivoMediaTransport,
+    build_answer_xml,
+    wait_for_plivo_start,
+)
 from app.transport.base import TransportClosed
 from app.transport.browser_ws import BrowserWebSocketTransport
 
@@ -140,6 +145,60 @@ def _build_store(settings: Settings, cfg: ClinicConfig):
         internal_api_key=integration.internal_api_key,
         cfg=cfg,
     )
+
+
+def _new_session(
+    state: Any, transport: Any, session_id: str
+) -> VoiceSession:
+    """Build one VoiceSession over any AudioTransport (browser or telephony)."""
+    executor = ToolExecutor(
+        state.store, state.cfg, SystemClock(ZoneInfo(CLINIC_TZ)), session_id
+    )
+    brain = ReceptionistBrain(
+        GroqLLMClient(state.settings),
+        executor,
+        state.cfg,
+        SystemClock(ZoneInfo(CLINIC_TZ)),
+        store=state.store,
+    )
+    return VoiceSession(
+        transport=transport,
+        stt_factory=lambda fmt: SarvamSTTClient(
+            state.settings.sarvam_api_key.get_secret_value(),
+            state.cfg,
+            fmt,
+        ),
+        tts_factory=lambda fmt: _build_tts(
+            state.settings, state.cfg, fmt
+        ),
+        brain=brain,
+        fillers=state.fillers,
+        cfg=state.cfg,
+        metrics=state.metrics,
+        session_id=session_id,
+        max_session_s=state.settings.max_session_seconds,
+        store=state.store,
+    )
+
+
+async def _plivo_answer_params(request: Request) -> dict[str, str]:
+    """Read Plivo's form body without the optional python-multipart package.
+
+    Plivo posts ``application/x-www-form-urlencoded``; query parameters are
+    merged in so the GET variant works for probes and health checks.
+    """
+    params = {key: value for key, value in request.query_params.items()}
+    body = await request.body()
+    if body:
+        params.update(
+            dict(
+                parse_qsl(
+                    body.decode("utf-8", "replace"),
+                    keep_blank_values=True,
+                )
+            )
+        )
+    return params
 
 
 def _configure_logging(settings: Settings) -> None:
@@ -249,39 +308,79 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await websocket.close(code=1008, reason="origin")
             return
         session_id = uuid4().hex[:12]
-        executor = ToolExecutor(
-            state.store, state.cfg, SystemClock(ZoneInfo(CLINIC_TZ)), session_id
-        )
-        brain = ReceptionistBrain(
-            GroqLLMClient(state.settings),
-            executor,
-            state.cfg,
-            SystemClock(ZoneInfo(CLINIC_TZ)),
-            store=state.store,
-        )
         transport = BrowserWebSocketTransport(websocket, {origin})
-        session = VoiceSession(
-            transport=transport,
-            stt_factory=lambda fmt: SarvamSTTClient(
-                state.settings.sarvam_api_key.get_secret_value(),
-                state.cfg,
-                fmt,
-            ),
-            tts_factory=lambda fmt: _build_tts(
-                state.settings, state.cfg, fmt
-            ),
-            brain=brain,
-            fillers=state.fillers,
-            cfg=state.cfg,
-            metrics=state.metrics,
-            session_id=session_id,
-            max_session_s=state.settings.max_session_seconds,
-            store=state.store,
-        )
+        session = _new_session(state, transport, session_id)
         try:
             await session.run()
         except TransportClosed:
             # Handshake rejected (bad origin / missing start) or caller hung up.
+            logger.info("session_closed session_id=%s", session_id)
+        finally:
+            try:
+                await transport.close(code=1000, reason="session_end")
+            except Exception:  # noqa: BLE001 - best effort on a dead socket
+                pass
+
+    @app.get("/telephony/plivo/answer")
+    @app.post("/telephony/plivo/answer")
+    async def plivo_answer(request: Request) -> Response:
+        """Return Plivo XML that streams the call audio to our WebSocket.
+
+        Plivo sends ``From``/``To``/``CallUUID`` as form fields. The caller is
+        normalized to the ``91XXXXXXXXXX`` form used by the booking store and
+        passed on the stream URL; the XML builder escapes ``&`` to ``&amp;``.
+        """
+        params = await _plivo_answer_params(request)
+        caller = normalize_indian_phone(
+            params.get("From") or params.get("from") or ""
+        )
+        call_uuid = (params.get("CallUUID") or params.get("call_uuid") or "").strip()
+        host = (request.headers.get("host") or "").strip()
+        if not host:
+            host = request.url.hostname or "localhost"
+        ws_url = (
+            f"wss://{host}/ws/plivo"
+            f"?caller={quote(caller, safe='')}"
+            f"&call_uuid={quote(call_uuid, safe='')}"
+        )
+        logger.info(
+            "plivo_answer call_uuid=%s caller_present=%s",
+            _ascii_log(call_uuid),
+            str(bool(caller)).lower(),
+        )
+        return Response(
+            content=build_answer_xml(ws_url), media_type="application/xml"
+        )
+
+    @app.websocket("/ws/plivo")
+    async def plivo_websocket(websocket: WebSocket) -> None:
+        """Bridge Plivo's bidirectional media stream to a VoiceSession.
+
+        Plivo never sends a browser ``Origin`` header, so no origin gate runs
+        here; the stream URL itself is only exposed through the answer XML.
+        """
+        state = websocket.app.state
+        await websocket.accept()
+        try:
+            start = await wait_for_plivo_start(websocket)
+        except TransportClosed:
+            logger.warning("plivo_start_rejected")
+            try:
+                await websocket.close(code=1008, reason="start")
+            except Exception:  # noqa: BLE001 - socket may already be gone
+                pass
+            return
+        session_id = uuid4().hex[:12]
+        logger.info(
+            "plivo_call_started session_id=%s call_id=%s",
+            session_id,
+            _ascii_log(start.call_id),
+        )
+        transport = PlivoMediaTransport(websocket, start=start)
+        session = _new_session(state, transport, session_id)
+        try:
+            await session.run()
+        except TransportClosed:
             logger.info("session_closed session_id=%s", session_id)
         finally:
             try:
