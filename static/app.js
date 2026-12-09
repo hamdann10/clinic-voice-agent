@@ -1,4 +1,4 @@
-/* Clinic voice agent browser client (vanilla ES2020, no build step, no CDN). */
+/* Dero Skin Clinic demo client (vanilla ES2020, no build step, no CDN). */
 
 (() => {
   "use strict";
@@ -11,39 +11,34 @@
   const DUCK_GAIN = 0.2;
   const DUCK_RESTORE_MS = 800;
   const HANGUP_DRAIN_MS = 5000;
-
-  const DEMO_CALLER_PHONE = "+919876543210";
-  const CALLER_PHONE = (() => {
-    const configured =
-      typeof window.CLINIC_CALLER_PHONE === "string"
-        ? window.CLINIC_CALLER_PHONE.trim()
-        : "";
-    if (configured) {
-      return configured;
-    }
-    const fromQuery = (
-      new URLSearchParams(location.search).get("caller_phone") || ""
-    ).trim();
-    return fromQuery || DEMO_CALLER_PHONE;
-  })();
+  const DEFAULT_PHONE = "9876543210";
 
   const STATE_LABELS = {
-    idle: "Idle",
-    connecting: "Connecting",
-    listening: "Listening",
-    thinking: "Thinking",
-    speaking: "Speaking",
-    error: "Error",
+    idle: "Ready",
+    connecting: "Connecting\u2026",
+    listening: "Listening\u2026",
+    thinking: "Thinking\u2026",
+    speaking: "Speaking\u2026",
+    error: "Call ended",
   };
 
-  const WAKE_STATES = ["connecting", "listening", "thinking", "speaking"];
-
-  const statusEl = document.getElementById("status");
-  const statusLabelEl = statusEl.querySelector(".label");
-  const startBtn = document.getElementById("start-btn");
-  const stopBtn = document.getElementById("stop-btn");
-  const transcriptEl = document.getElementById("transcript");
-  const metricsEl = document.getElementById("metrics");
+  const preCallView = document.getElementById("pre-call");
+  const activeView = document.getElementById("active-call");
+  const postCallView = document.getElementById("post-call");
+  const callBtn = document.getElementById("call-btn");
+  const newCallBtn = document.getElementById("new-call-btn");
+  const endBtn = document.getElementById("end-btn");
+  const muteBtn = document.getElementById("mute-btn");
+  const muteLabel = document.getElementById("mute-label");
+  const phoneField = document.getElementById("phone-field");
+  const phoneInput = document.getElementById("phone-input");
+  const phoneError = document.getElementById("phone-error");
+  const timerEl = document.getElementById("timer");
+  const postDurationEl = document.getElementById("post-duration");
+  const statusEl = document.getElementById("call-status");
+  const statusTextEl = statusEl.querySelector(".status-text");
+  const ringEl = document.getElementById("audio-ring");
+  const callErrorEl = document.getElementById("call-error");
   const errorEl = document.getElementById("error");
 
   let ws = null;
@@ -53,6 +48,7 @@
   let captureNode = null;
   let playerNode = null;
   let playerGain = null;
+  let wakeLock = null;
 
   let state = "idle";
   let currentTurnId = 0;
@@ -67,7 +63,75 @@
   let hangupPending = false;
   let hangupTimer = null;
 
+  let callActive = false;
+  let socketOpened = false;
+  let callStartedAt = null;
+  let timerHandle = null;
+  let muted = false;
+  let ringFrame = null;
+  let ringLevel = 0;
+  let ringTarget = 0;
+
   window.__voiceAgent = { version: VERSION, state: "idle" };
+
+  function readDigits(raw) {
+    let digits = String(raw || "").replace(/\D/g, "");
+    if (digits.length > 10 && digits.startsWith("91")) {
+      digits = digits.slice(2);
+    }
+    if (digits.length === 11 && digits.startsWith("0")) {
+      digits = digits.slice(1);
+    }
+    return digits.slice(0, 10);
+  }
+
+  function initialPhoneDigits() {
+    const configured =
+      typeof window.CLINIC_CALLER_PHONE === "string"
+        ? window.CLINIC_CALLER_PHONE
+        : "";
+    const fromQuery =
+      new URLSearchParams(location.search).get("caller_phone") || "";
+    const digits = readDigits(configured || fromQuery || DEFAULT_PHONE);
+    return /^[6-9]\d{9}$/.test(digits) ? digits : DEFAULT_PHONE;
+  }
+
+  function clearPhoneError() {
+    phoneField.classList.remove("invalid");
+    phoneInput.removeAttribute("aria-invalid");
+    phoneError.hidden = true;
+  }
+
+  function showPhoneError() {
+    phoneField.classList.add("invalid");
+    phoneInput.setAttribute("aria-invalid", "true");
+    phoneError.hidden = false;
+  }
+
+  function validatePhone() {
+    const digits = readDigits(phoneInput.value);
+    phoneInput.value = digits;
+    if (!/^[6-9]\d{9}$/.test(digits)) {
+      showPhoneError();
+      phoneInput.focus();
+      return "";
+    }
+    clearPhoneError();
+    return digits;
+  }
+
+  function showView(name) {
+    const views = {
+      "pre-call": preCallView,
+      "active-call": activeView,
+      "post-call": postCallView,
+    };
+    Object.entries(views).forEach(([key, element]) => {
+      const active = key === name;
+      element.hidden = !active;
+      element.classList.toggle("is-active", active);
+    });
+  }
 
   function setState(next) {
     if (!STATE_LABELS[next]) {
@@ -75,7 +139,8 @@
     }
     state = next;
     statusEl.dataset.state = next;
-    statusLabelEl.textContent = STATE_LABELS[next];
+    statusTextEl.textContent = STATE_LABELS[next];
+    ringEl.dataset.state = next;
     window.__voiceAgent.state = next;
     if (next !== "speaking") {
       loudBatches = 0;
@@ -83,13 +148,18 @@
   }
 
   function showError(message) {
-    errorEl.textContent = message;
+    const text = message || "Something went wrong.";
+    errorEl.textContent = text;
     errorEl.hidden = false;
+    callErrorEl.textContent = text;
+    callErrorEl.hidden = false;
   }
 
   function clearError() {
     errorEl.textContent = "";
     errorEl.hidden = true;
+    callErrorEl.textContent = "";
+    callErrorEl.hidden = true;
   }
 
   function sendJson(payload) {
@@ -104,6 +174,161 @@
     } catch (_error) {
       return new AudioContext();
     }
+  }
+
+  function resumeContext(context) {
+    if (!context) {
+      return Promise.resolve();
+    }
+    try {
+      const result = context.resume();
+      return result && typeof result.then === "function"
+        ? result.catch(() => {})
+        : Promise.resolve();
+    } catch (_error) {
+      return Promise.resolve();
+    }
+  }
+
+  function primeAudio() {
+    // Creating and resuming the contexts in the click gesture is what makes
+    // iOS Safari and Android Chrome allow audio on the very first call.
+    if (!captureCtx || captureCtx.state === "closed") {
+      captureCtx = createContext(CAPTURE_RATE);
+    }
+    if (!playbackCtx || playbackCtx.state === "closed") {
+      playbackCtx = createContext(PLAYBACK_RATE);
+    }
+    return Promise.all([
+      resumeContext(captureCtx),
+      resumeContext(playbackCtx),
+    ]);
+  }
+
+  async function requestWakeLock() {
+    try {
+      if (!("wakeLock" in navigator)) {
+        return;
+      }
+      const lock = await navigator.wakeLock.request("screen");
+      if (!callActive) {
+        try {
+          await lock.release();
+        } catch (_error) {
+          /* the call already ended */
+        }
+        return;
+      }
+      wakeLock = lock;
+      lock.addEventListener("release", () => {
+        wakeLock = null;
+      });
+    } catch (_error) {
+      wakeLock = null;
+    }
+  }
+
+  async function releaseWakeLock() {
+    if (!wakeLock) {
+      return;
+    }
+    const lock = wakeLock;
+    wakeLock = null;
+    try {
+      await lock.release();
+    } catch (_error) {
+      /* the browser may already have released it */
+    }
+  }
+
+  function formatClock(totalSeconds) {
+    const safe = Math.max(0, Math.floor(totalSeconds));
+    const minutes = Math.floor(safe / 60);
+    const seconds = safe % 60;
+    return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(
+      2,
+      "0"
+    )}`;
+  }
+
+  function elapsedSeconds() {
+    return callStartedAt === null
+      ? 0
+      : (Date.now() - callStartedAt) / 1000;
+  }
+
+  function startTimer() {
+    if (timerHandle !== null) {
+      return;
+    }
+    callStartedAt = Date.now();
+    timerEl.textContent = "00:00";
+    timerHandle = window.setInterval(() => {
+      timerEl.textContent = formatClock(elapsedSeconds());
+    }, 1000);
+  }
+
+  function stopTimer() {
+    if (timerHandle !== null) {
+      window.clearInterval(timerHandle);
+      timerHandle = null;
+    }
+  }
+
+  function pushLevel(level) {
+    ringTarget = Math.max(0, Math.min(1, level));
+  }
+
+  function animateRing() {
+    if (!callActive) {
+      ringFrame = null;
+      return;
+    }
+    if (state === "speaking") {
+      ringTarget = Math.max(ringTarget, 0.18);
+    }
+    ringLevel += (ringTarget - ringLevel) * 0.18;
+    ringTarget *= 0.92;
+    ringEl.style.setProperty("--level", ringLevel.toFixed(3));
+    ringFrame = window.requestAnimationFrame(animateRing);
+  }
+
+  function startRing() {
+    if (ringFrame !== null) {
+      return;
+    }
+    ringLevel = 0;
+    ringTarget = 0;
+    ringFrame = window.requestAnimationFrame(animateRing);
+  }
+
+  function stopRing() {
+    if (ringFrame !== null) {
+      window.cancelAnimationFrame(ringFrame);
+      ringFrame = null;
+    }
+    ringLevel = 0;
+    ringTarget = 0;
+    ringEl.style.setProperty("--level", "0");
+  }
+
+  function updateMuteButton() {
+    muteBtn.classList.toggle("is-muted", muted);
+    muteBtn.setAttribute("aria-pressed", muted ? "true" : "false");
+    muteLabel.textContent = muted ? "Unmute" : "Mute";
+  }
+
+  function toggleMute() {
+    if (!callActive) {
+      return;
+    }
+    muted = !muted;
+    if (micStream) {
+      micStream.getAudioTracks().forEach((track) => {
+        track.enabled = !muted;
+      });
+    }
+    updateMuteButton();
   }
 
   function restoreGain() {
@@ -133,6 +358,7 @@
   }
 
   function trackLevel(rms) {
+    pushLevel(rms * 6);
     if (state !== "speaking") {
       loudBatches = 0;
       return;
@@ -225,41 +451,18 @@
     const sampleCount = (buffer.byteLength - 4) >> 1;
     const pcm = new Int16Array(buffer, 4, sampleCount);
     const samples = new Float32Array(sampleCount);
+    let sumSquares = 0;
     for (let i = 0; i < sampleCount; i += 1) {
-      samples[i] = pcm[i] / 32768;
+      const value = pcm[i] / 32768;
+      samples[i] = value;
+      sumSquares += value * value;
+    }
+    if (sampleCount > 0) {
+      pushLevel(Math.sqrt(sumSquares / sampleCount) * 6);
     }
     playerNode.port.postMessage({ type: "push", turnId, samples }, [
       samples.buffer,
     ]);
-  }
-
-  function addTranscript(role, text, final, turnId) {
-    let item = transcriptEl.querySelector(
-      `li[data-role="${role}"][data-turn="${turnId}"][data-final="false"]`
-    );
-    if (!item) {
-      item = document.createElement("li");
-      item.className = role === "assistant" ? "assistant" : "user";
-      item.dataset.role = role;
-      item.dataset.turn = String(turnId);
-      transcriptEl.appendChild(item);
-    }
-    item.textContent = text;
-    item.dataset.final = final ? "true" : "false";
-    transcriptEl.scrollTop = transcriptEl.scrollHeight;
-  }
-
-  function renderMetrics(metrics) {
-    const format = (value) =>
-      typeof value === "number" ? `${Math.round(value)}ms` : "\u2014";
-    metricsEl.textContent = [
-      `Turn ${metrics.turn_id}`,
-      `STT ${format(metrics.stt_ms)}`,
-      `LLM ${format(metrics.llm_first_token_ms)}`,
-      `Tool ${format(metrics.tool_ms)}`,
-      `TTS ${format(metrics.tts_first_audio_ms)}`,
-      `E2E ${format(metrics.e2e_ms)}`,
-    ].join(" \u00b7 ");
   }
 
   function onServerError(event) {
@@ -271,13 +474,11 @@
   }
 
   function onServerHangup(event) {
-    // A normal "we are done" close: no error banner, just stop cleanly.
+    // A normal "we are done" close: let the goodbye audio drain, then summarise.
     window.__voiceAgent.lastHangup =
       event && event.reason ? event.reason : "completed";
     hangupPending = true;
     if (pendingPlaybackTurn !== null) {
-      // pcm-player still holds buffered goodbye audio: let it drain first so
-      // the last words are never clipped, guarded by a short safety timeout.
       if (hangupTimer !== null) {
         clearTimeout(hangupTimer);
       }
@@ -296,28 +497,7 @@
       clearTimeout(hangupTimer);
       hangupTimer = null;
     }
-    stopRequested = true;
-    pendingPlaybackTurn = null;
-    drainedTurnId = null;
-    if (duckTimer !== null) {
-      clearTimeout(duckTimer);
-      duckTimer = null;
-    }
-    ducked = false;
-    loudBatches = 0;
-    if (ws) {
-      const socket = ws;
-      ws = null;
-      try {
-        socket.close();
-      } catch (_error) {
-        /* already closing */
-      }
-    }
-    void cleanupAudio();
-    startBtn.disabled = false;
-    stopBtn.disabled = true;
-    setState("idle");
+    finishCall(true);
   }
 
   function handleServerEvent(event) {
@@ -328,7 +508,7 @@
         setState(event.state);
         break;
       case "transcript":
-        addTranscript(event.role, event.text, event.final, event.turn_id);
+        // Deliberately not rendered: the demo is a phone call, not a chat.
         break;
       case "audio_start":
         currentTurnId = Math.max(currentTurnId, event.turn_id);
@@ -344,7 +524,6 @@
       case "tool":
         break;
       case "metrics":
-        renderMetrics(event);
         break;
       case "error":
         onServerError(event);
@@ -391,44 +570,29 @@
         /* already closed */
       }
     }
+    await releaseWakeLock();
   }
 
-  function onSocketClose() {
+  function closeSocket() {
+    if (!ws) {
+      return;
+    }
+    const socket = ws;
     ws = null;
-    hangupPending = false;
-    if (hangupTimer !== null) {
-      clearTimeout(hangupTimer);
-      hangupTimer = null;
+    try {
+      socket.close();
+    } catch (_error) {
+      /* already closing */
     }
-    stopBtn.disabled = true;
-    startBtn.disabled = false;
-    ducked = false;
-    loudBatches = 0;
-    if (duckTimer !== null) {
-      clearTimeout(duckTimer);
-      duckTimer = null;
-    }
-    void cleanupAudio();
-    if (fatalError) {
-      return;
-    }
-    if (stopRequested) {
-      stopRequested = false;
-      setState("idle");
-      return;
-    }
-    setState("idle");
   }
 
-  async function start() {
-    if (WAKE_STATES.includes(state)) {
-      return;
-    }
+  function beginCallUI() {
     clearError();
+    clearPhoneError();
+    callActive = true;
+    socketOpened = false;
     fatalError = false;
     stopRequested = false;
-    pendingPlaybackTurn = null;
-    drainedTurnId = null;
     hangupPending = false;
     if (hangupTimer !== null) {
       clearTimeout(hangupTimer);
@@ -436,25 +600,147 @@
     }
     currentTurnId = 0;
     playingTurnId = 0;
-    stopBtn.disabled = true;
-    startBtn.disabled = true;
+    pendingPlaybackTurn = null;
+    drainedTurnId = null;
+    muted = false;
+    updateMuteButton();
+    callBtn.disabled = true;
     setState("connecting");
+    showView("active-call");
+    startTimer();
+    startRing();
+  }
+
+  function finishCall(showSummary) {
+    if (!callActive) {
+      return;
+    }
+    const duration = formatClock(elapsedSeconds());
+    callActive = false;
+    socketOpened = false;
+    stopRequested = false;
+    fatalError = false;
+    hangupPending = false;
+    stopTimer();
+    stopRing();
+    if (hangupTimer !== null) {
+      clearTimeout(hangupTimer);
+      hangupTimer = null;
+    }
+    if (duckTimer !== null) {
+      clearTimeout(duckTimer);
+      duckTimer = null;
+    }
+    ducked = false;
+    loudBatches = 0;
+    muted = false;
+    updateMuteButton();
+    closeSocket();
+    void cleanupAudio();
+    setState("idle");
+    callBtn.disabled = false;
+    if (showSummary) {
+      postDurationEl.textContent = duration;
+      showView("post-call");
+    } else {
+      showView("pre-call");
+    }
+    callStartedAt = null;
+  }
+
+  async function abortCall(message) {
+    callActive = false;
+    socketOpened = false;
+    stopRequested = false;
+    hangupPending = false;
+    stopTimer();
+    stopRing();
+    if (hangupTimer !== null) {
+      clearTimeout(hangupTimer);
+      hangupTimer = null;
+    }
+    muted = false;
+    updateMuteButton();
+    closeSocket();
+    await cleanupAudio();
+    setState("error");
+    showError(message || "Could not start the call.");
+    callBtn.disabled = false;
+    showView("pre-call");
+    callStartedAt = null;
+  }
+
+  function onSocketClose() {
+    ws = null;
+    if (!callActive) {
+      return;
+    }
+    if (hangupPending) {
+      finishHangup();
+      return;
+    }
+    // A connected call gets the summary; a failed handshake returns to the
+    // dialler so the tester can retry without reloading.
+    finishCall(socketOpened);
+  }
+
+  function stop() {
+    if (!callActive) {
+      return;
+    }
+    stopRequested = true;
+    sendJson({ type: "stop" });
+    finishCall(true);
+  }
+
+  function resetDemo() {
+    clearError();
+    clearPhoneError();
+    phoneInput.value = "";
+    callActive = false;
+    socketOpened = false;
+    stopRequested = false;
+    fatalError = false;
+    hangupPending = false;
+    callStartedAt = null;
+    stopTimer();
+    stopRing();
+    setState("idle");
+    callBtn.disabled = false;
+    showView("pre-call");
+  }
+
+  async function start(digits, primed) {
+    if (callActive) {
+      return;
+    }
+    beginCallUI();
+    const callerPhone = `+91${digits}`;
 
     try {
+      await primed;
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         throw new Error("Microphone access is not available in this browser.");
       }
+      if (!captureCtx || captureCtx.state === "closed") {
+        captureCtx = createContext(CAPTURE_RATE);
+      }
+      if (!playbackCtx || playbackCtx.state === "closed") {
+        playbackCtx = createContext(PLAYBACK_RATE);
+      }
+
       micStream = await navigator.mediaDevices.getUserMedia({
         audio: {
-          channelCount: 1,
           echoCancellation: true,
           noiseSuppression: true,
           autoGainControl: true,
+          channelCount: 1,
         },
       });
+      micStream.getAudioTracks().forEach((track) => {
+        track.enabled = !muted;
+      });
 
-      captureCtx = createContext(CAPTURE_RATE);
-      playbackCtx = createContext(PLAYBACK_RATE);
       await captureCtx.audioWorklet.addModule("worklets.js");
       await playbackCtx.audioWorklet.addModule("worklets.js");
 
@@ -487,19 +773,21 @@
       playerGain.connect(playbackCtx.destination);
 
       await Promise.all([captureCtx.resume(), playbackCtx.resume()]);
+      void requestWakeLock();
 
       const scheme = location.protocol === "https:" ? "wss" : "ws";
       ws = new WebSocket(`${scheme}://${location.host}/ws`);
       ws.binaryType = "arraybuffer";
       ws.onopen = () => {
+        socketOpened = true;
+        // Exact /ws handshake contract: do not change these keys or values.
         sendJson({
           type: "start",
           sample_rate: CAPTURE_RATE,
           encoding: "linear16",
           client_version: VERSION,
-          caller_phone: CALLER_PHONE,
+          caller_phone: callerPhone,
         });
-        stopBtn.disabled = false;
       };
       ws.onmessage = onSocketMessage;
       ws.onerror = () => {
@@ -507,48 +795,43 @@
       };
       ws.onclose = onSocketClose;
     } catch (error) {
-      showError(error && error.message ? error.message : "Could not start audio.");
-      setState("error");
-      startBtn.disabled = false;
-      stopBtn.disabled = true;
-      await cleanupAudio();
+      await abortCall(
+        error && error.message ? error.message : "Could not start audio."
+      );
     }
   }
 
-  function stop() {
-    stopRequested = true;
-    sendJson({ type: "stop" });
-    if (ws) {
-      try {
-        ws.close();
-      } catch (_error) {
-        /* already closing */
-      }
-      ws = null;
-    }
-    pendingPlaybackTurn = null;
-    drainedTurnId = null;
-    hangupPending = false;
-    if (hangupTimer !== null) {
-      clearTimeout(hangupTimer);
-      hangupTimer = null;
-    }
-    if (duckTimer !== null) {
-      clearTimeout(duckTimer);
-      duckTimer = null;
-    }
-    ducked = false;
-    loudBatches = 0;
-    void cleanupAudio();
-    startBtn.disabled = false;
-    stopBtn.disabled = true;
-    setState("idle");
-  }
+  phoneInput.value = initialPhoneDigits();
 
-  startBtn.addEventListener("click", () => {
-    void start();
+  phoneInput.addEventListener("input", () => {
+    const digits = readDigits(phoneInput.value);
+    if (phoneInput.value !== digits) {
+      phoneInput.value = digits;
+    }
+    if (/^[6-9]\d{9}$/.test(digits)) {
+      clearPhoneError();
+    }
   });
-  stopBtn.addEventListener("click", stop);
+
+  callBtn.addEventListener("click", () => {
+    const digits = validatePhone();
+    if (!digits) {
+      return;
+    }
+    let primed;
+    try {
+      primed = primeAudio();
+    } catch (_error) {
+      primed = Promise.resolve();
+    }
+    void start(digits, primed);
+  });
+
+  endBtn.addEventListener("click", stop);
+  muteBtn.addEventListener("click", toggleMute);
+  newCallBtn.addEventListener("click", resetDemo);
 
   setState("idle");
+  showView("pre-call");
+  updateMuteButton();
 })();
