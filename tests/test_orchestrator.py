@@ -160,6 +160,66 @@ class FailingTTS(FakeTTS):
         return agen()
 
 
+class FirstAudioDeadlineTTS(FakeTTS):
+    """ElevenLabs-style client: the first-audio countdown starts at stream start.
+
+    A 7 s tool call therefore used to consume the whole budget before any text
+    existed. The orchestrator must not open this stream until text is ready.
+    """
+
+    FIRST_AUDIO_S = 0.4
+
+    def __init__(self, texts: list[str] | None = None) -> None:
+        super().__init__(texts)
+        self.stream_started_at: float | None = None
+
+    def synthesize_stream(self, text_chunks):
+        async def agen():
+            self.stream_started_at = time.monotonic()
+            deadline = self.stream_started_at + self.FIRST_AUDIO_S
+            async for _text in text_chunks:
+                pass
+            if time.monotonic() > deadline:
+                raise TTSError("first_audio_timeout")
+            pcm = bytes([0x40]) * self.CHUNK_BYTES
+            self.sent_audio.append(pcm)
+            yield pcm
+
+        return agen()
+
+
+class SlowToolBrain:
+    """One turn that stalls inside a booking write, then speaks."""
+
+    def __init__(self, tool_name: str, delay_s: float, text: str) -> None:
+        self._tool_name = tool_name
+        self._delay_s = delay_s
+        self._text = text
+        self.tool_started_at: float | None = None
+
+    def start(self, state: ConversationState) -> None:
+        state.messages.append({"role": "assistant", "content": "നമസ്കാരം"})
+
+    def note_not_understood(self, state: ConversationState) -> None:
+        state.failed_understandings += 1
+
+    async def respond(self, state: ConversationState, user_text: str):
+        self.tool_started_at = time.monotonic()
+        yield BrainToolStarted(name=self._tool_name, arguments={})
+        await asyncio.sleep(self._delay_s)
+        yield BrainToolFinished(
+            name=self._tool_name,
+            result={"ok": True, "booking_id": "DERO-1"},
+            duration_ms=self._delay_s * 1000.0,
+        )
+        yield BrainTextDelta(text=self._text)
+        yield BrainTurnComplete(
+            spoken_text=self._text,
+            llm_first_token_ms=self._delay_s * 1000.0,
+            fallback_used=False,
+        )
+
+
 class FakeFillerBank:
     def __init__(self, clips: dict) -> None:
         self._clips = dict(clips)
@@ -318,6 +378,11 @@ async def test_final_transcript_runs_turn_and_writes_metrics(tmp_path, cfg):
     assert any(s.state == "speaking" for s in states)
 
     turn1_frames = [f for f in transport.sent_frames if f[0] == 1]
+    ok = await wait_until(
+        lambda: any(f[0] == 1 for f in transport.sent_frames)
+    )
+    assert ok
+    turn1_frames = [f for f in transport.sent_frames if f[0] == 1]
     assert len(turn1_frames) >= 1
 
     metrics_path = tmp_path / "metrics.jsonl"
@@ -370,6 +435,12 @@ async def test_tool_call_plays_checking_filler_before_tts(tmp_path, cfg):
     )
     assert ok
 
+    ok = await wait_until(
+        lambda: any(
+            f[0] == 1 and f[1][0] == 0x40 for f in transport.sent_frames
+        )
+    )
+    assert ok
     filler_frame = next(
         f for f in transport.sent_frames if f[0] == 1 and f[1][0] == 0x02
     )
@@ -381,6 +452,73 @@ async def test_tool_call_plays_checking_filler_before_tts(tmp_path, cfg):
 
     transport.incoming_queue.put_nowait(ClientStop(type="stop"))
     await asyncio.wait_for(run_task, timeout=1.0)
+
+
+async def test_slow_booking_tool_does_not_trip_first_audio_timeout(
+    tmp_path, cfg, caplog
+):
+    """A >5 s write must not consume the TTS first-audio budget."""
+    caplog.set_level("ERROR", logger="app.pipeline.orchestrator")
+
+    transport = FakeTransport()
+    stt = FakeSTT([STTFinal(utterance_idx=0, text="അതെ, ബുക്ക് ചെയ്യൂ")])
+    tts = FirstAudioDeadlineTTS(["അപ്പോയിന്റ്മെന്റ് ബുക്ക് ചെയ്തു."])
+    brain = SlowToolBrain(
+        tool_name="book_appointment",
+        delay_s=5.2,
+        text="അപ്പോയിന്റ്മെന്റ് ബുക്ക് ചെയ്തു.",
+    )
+    metrics = MetricsSink(tmp_path / "metrics.jsonl")
+    session = build_session(transport, stt, tts, brain, metrics, cfg)
+
+    run_task = asyncio.create_task(session.run())
+
+    transcript_ok = await wait_until(
+        lambda: any(
+            isinstance(e, ServerTranscript)
+            and e.final
+            and e.role == "assistant"
+            and e.turn_id == 1
+            for e in transport.sent_events
+        ),
+        timeout=10.0,
+    )
+    assert transcript_ok
+
+    audio_ok = await wait_until(
+        lambda: any(
+            f[0] == 1 and f[1][0] == 0x40 for f in transport.sent_frames
+        ),
+        timeout=5.0,
+    )
+    assert audio_ok, "no TTS audio after the slow booking write"
+
+    # The stream (and its countdown) may only open after the write finished.
+    assert brain.tool_started_at is not None
+    assert tts.stream_started_at is not None
+    assert tts.stream_started_at - brain.tool_started_at > 5.0
+
+    # The caller heard the cached booking reassurance during the write.
+    booking_filler = [
+        f for f in transport.sent_frames if f[0] == 1 and f[1][0] == 0x03
+    ]
+    assert booking_filler
+    tts_frames = [
+        f for f in transport.sent_frames if f[0] == 1 and f[1][0] == 0x40
+    ]
+    assert transport.sent_frames.index(booking_filler[0]) < (
+        transport.sent_frames.index(tts_frames[0])
+    )
+
+    # No timeout, no tech-error filler, no fatal session error.
+    assert "first_audio_timeout" not in caplog.text
+    assert not any(
+        f[0] == 1 and f[1][0] == 0x05 for f in transport.sent_frames
+    )
+    assert not any(isinstance(e, ServerError) for e in transport.sent_events)
+
+    transport.incoming_queue.put_nowait(ClientStop(type="stop"))
+    await asyncio.wait_for(run_task, timeout=2.0)
 
 
 async def test_barge_in_cancels_turn_and_starts_next(tmp_path, cfg):

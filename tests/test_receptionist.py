@@ -1,5 +1,7 @@
 import json
+from datetime import date, time
 
+from app.booking.models import BookingRequest
 from app.brain.llm import (
     LLMRateLimited,
     LLMTextDelta,
@@ -18,11 +20,43 @@ from app.brain.receptionist import (
 from app.brain.tools import ToolExecutor
 
 
-def make_brain(cfg, fixed_clock, memory_store, script, session_id="sess_brain"):
+def make_brain(
+    cfg,
+    fixed_clock,
+    memory_store,
+    script,
+    session_id="sess_brain",
+    store=None,
+):
     llm = ScriptedLLMClient(script)
     tools = ToolExecutor(memory_store, cfg, fixed_clock, session_id)
-    brain = ReceptionistBrain(llm, tools, cfg, fixed_clock)
+    brain = ReceptionistBrain(
+        llm,
+        tools,
+        cfg,
+        fixed_clock,
+        store=store if store is not None else memory_store,
+    )
     return brain, llm, tools
+
+
+async def seed_booking(
+    memory_store,
+    *,
+    phone: str = "9876543210",
+    start: time = time(10, 30),
+):
+    return await memory_store.book(
+        BookingRequest(
+            patient_name="Rahul Menon",
+            phone_number=phone,
+            date=date(2026, 11, 25),
+            start=start,
+            doctor_id="dr_anil",
+            reason="fever",
+            session_id="seed",
+        )
+    )
 
 
 async def collect(brain, state, user_text):
@@ -137,6 +171,9 @@ async def test_claim_guard_allows_after_booking(cfg, fixed_clock, memory_store):
     assert tools.successful_booking_ids
     deltas = [e for e in events if isinstance(e, BrainTextDelta)]
     assert [d.text for d in deltas] == ["അപ്പോയിന്റ്മെന്റ് ബുക്ക് ചെയ്തു."]
+    assert state.new_booking_created is True
+    assert state.booking_succeeded is True
+    assert state.patient_name == "Rahul Menon"
 
 
 async def test_cancellation_drops_dangling_tool_calls(
@@ -211,3 +248,182 @@ async def test_llm_rate_limited_falls_back(cfg, fixed_clock, memory_store):
     assert deltas == [cfg.filler_text("tech_error")]
     complete = [e for e in events if isinstance(e, BrainTurnComplete)][0]
     assert complete.fallback_used is True
+
+
+# ---- cancel / reschedule tool flows --------------------------------------
+
+
+async def test_lookup_then_cancel_flow(cfg, fixed_clock, memory_store):
+    booking = await seed_booking(memory_store)
+    lookup_call = LLMToolCall(
+        id="call_lookup",
+        name="lookup_bookings",
+        arguments_json='{"phone":"+919876543210"}',
+    )
+    cancel_call = LLMToolCall(
+        id="call_cancel",
+        name="cancel_appointment",
+        arguments_json=json.dumps(
+            {
+                "phone": "+919876543210",
+                "booking_id": booking.booking_id,
+                "reason": "not needed",
+            }
+        ),
+    )
+    brain, llm, tools = make_brain(
+        cfg,
+        fixed_clock,
+        memory_store,
+        [
+            [lookup_call],
+            [cancel_call],
+            [LLMTextDelta("ശരി, അപ്പോയിന്റ്മെന്റ് cancel ചെയ്തു.")],
+        ],
+    )
+    state = ConversationState(
+        session_id="sess_cancel", caller_phone="+919876543210"
+    )
+    brain.start(state)
+
+    events = await collect(brain, state, "എന്റെ appointment cancel ചെയ്യണം")
+
+    finished = [e for e in events if isinstance(e, BrainToolFinished)]
+    assert [e.name for e in finished] == ["lookup_bookings", "cancel_appointment"]
+    assert all(e.result.get("ok") for e in finished)
+    assert finished[0].result["bookings"][0]["booking_id"] == booking.booking_id
+    assert finished[0].result["bookings"][0]["display_time"] == "10:30 AM"
+
+    tool_messages = [m for m in state.messages if m["role"] == "tool"]
+    assert len(tool_messages) == 2
+    assert booking.booking_id in tool_messages[0]["content"]
+    assert booking.booking_id not in tool_messages[1]["content"]
+
+    assert memory_store.booking_records[booking.booking_id]["status"] == "cancelled"
+    assert state.new_booking_created is False
+    assert state.patient_name == "Rahul Menon"
+
+
+async def test_lookup_then_reschedule_flow(cfg, fixed_clock, memory_store):
+    booking = await seed_booking(memory_store)
+    lookup_call = LLMToolCall(
+        id="call_lookup",
+        name="lookup_bookings",
+        arguments_json='{"phone":"9876543210"}',
+    )
+    reschedule_call = LLMToolCall(
+        id="call_move",
+        name="reschedule_appointment",
+        arguments_json=json.dumps(
+            {
+                "phone": "9876543210",
+                "booking_id": booking.booking_id,
+                "new_date": "2026-11-25",
+                "new_start_time": "11:00",
+            }
+        ),
+    )
+    brain, llm, tools = make_brain(
+        cfg,
+        fixed_clock,
+        memory_store,
+        [
+            [lookup_call],
+            [reschedule_call],
+            [LLMTextDelta("ശരി, 11 മണിക്ക് rescheduled and confirmed.")],
+        ],
+    )
+    state = ConversationState(
+        session_id="sess_move", caller_phone="+919876543210"
+    )
+    brain.start(state)
+
+    events = await collect(brain, state, "11 മണിക്ക് മാറ്റാമോ?")
+
+    finished = [e for e in events if isinstance(e, BrainToolFinished)]
+    assert [e.name for e in finished] == [
+        "lookup_bookings",
+        "reschedule_appointment",
+    ]
+    assert finished[1].result["ok"] is True
+    assert finished[1].result["display_time"] == "11:00 AM"
+
+    record = memory_store.booking_records[booking.booking_id]
+    assert record["start_time"] == "11:00"
+    assert record["display_time"] == "11:00 AM"
+    assert state.new_booking_created is False
+    # A confirmed reschedule may speak "confirmed" without a booking claim.
+    deltas = [e.text for e in events if isinstance(e, BrainTextDelta)]
+    assert deltas == ["ശരി, 11 മണിക്ക് rescheduled and confirmed."]
+
+
+async def test_reschedule_slot_unavailable_returns_suggestions(
+    cfg, fixed_clock, memory_store
+):
+    booking = await seed_booking(memory_store)
+    await seed_booking(memory_store, phone="9123456789", start=time(11, 0))
+    reschedule_call = LLMToolCall(
+        id="call_move",
+        name="reschedule_appointment",
+        arguments_json=json.dumps(
+            {
+                "phone": "9876543210",
+                "booking_id": booking.booking_id,
+                "new_date": "2026-11-25",
+                "new_start_time": "11:00",
+            }
+        ),
+    )
+    brain, llm, tools = make_brain(
+        cfg,
+        fixed_clock,
+        memory_store,
+        [
+            [reschedule_call],
+            [LLMTextDelta("ആ സമയം ഫ്രീ അല്ല.")],
+        ],
+    )
+    state = ConversationState(
+        session_id="sess_move_busy", caller_phone="+919876543210"
+    )
+    brain.start(state)
+
+    events = await collect(brain, state, "11 മണിക്ക് മാറ്റാമോ?")
+
+    finished = [e for e in events if isinstance(e, BrainToolFinished)]
+    assert finished[0].result["ok"] is False
+    assert finished[0].result["error"] == "slot_unavailable"
+    assert finished[0].result["suggested_slots"]
+    assert all(
+        "AM" in slot or "PM" in slot
+        for slot in finished[0].result["suggested_slots"]
+    )
+    assert state.new_booking_created is False
+
+
+async def test_callback_does_not_set_new_booking_created(
+    cfg, fixed_clock, memory_store
+):
+    callback_call = LLMToolCall(
+        id="call_cb",
+        name="log_callback_request",
+        arguments_json=json.dumps(
+            {"phone_number": "9876543210", "notes": "wants staff"}
+        ),
+    )
+    brain, llm, tools = make_brain(
+        cfg,
+        fixed_clock,
+        memory_store,
+        [[callback_call], [LLMTextDelta("ശരി, staff വിളിക്കും.")]],
+    )
+    state = ConversationState(
+        session_id="sess_cb", caller_phone="+919876543210"
+    )
+    brain.start(state)
+
+    await collect(brain, state, "staff-നോട് സംസാരിക്കണം")
+
+    assert len(memory_store.callbacks) == 1
+    assert state.callback_logged is True
+    assert state.new_booking_created is False

@@ -14,8 +14,6 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field
-from datetime import date as date_type
-from datetime import time as time_type
 from typing import AsyncIterator
 
 from app.brain.llm import (
@@ -29,29 +27,21 @@ from app.brain.prompts import (
     MARKDOWN_STRIP_RE,
     build_system_prompt,
 )
+from app.booking.base import BookingStore
+from app.booking.clinic_bot_store import (
+    DEFAULT_SERVICE,
+    normalize_indian_phone,
+    to_hhmm,
+)
+from app.booking.models import BookingStoreError
 from app.brain.tools import TOOL_SCHEMAS, ToolExecutor
 from app.clock import Clock
 from app.config import ClinicConfig
-from app.notifications.clinic_bot import ClinicBotBridge, normalize_indian_phone
 
 logger = logging.getLogger(__name__)
 
 CLINIC_PROMPT_NAME = "Dero Skin Clinic"
 CLINIC_PROMPT_NAME_ML = "ഡെറോ സ്കിൻ ക്ലിനിക്"
-_MONTH_LABELS = (
-    "Jan",
-    "Feb",
-    "Mar",
-    "Apr",
-    "May",
-    "Jun",
-    "Jul",
-    "Aug",
-    "Sep",
-    "Oct",
-    "Nov",
-    "Dec",
-)
 
 CALLBACK_INSTRUCTION = (
     "The caller was not understood twice. Offer a callback now and ask for "
@@ -87,6 +77,19 @@ CALLER_PHONE_CONTEXT = (
     "different number if they say this one is wrong."
 )
 
+APPOINTMENT_CHANGES_RULES = (
+    "CANCEL AND RESCHEDULE: If the caller wants to cancel or move an existing "
+    "appointment, call lookup_bookings with their phone number first. Never ask "
+    "the caller to remember, spell out, or read back a booking reference such "
+    "as DERO-XXXX, and never speak a booking id aloud yourself. Read back the "
+    "found appointment (service, date and a natural 12-hour Malayalam time) and "
+    "get one quick verbal yes before calling cancel_appointment or "
+    "reschedule_appointment. If book_appointment or reschedule_appointment "
+    "returns slot_unavailable, apologise briefly and offer the returned "
+    "suggested_slots in 12-hour time. Always check ok in the tool result before "
+    "saying anything succeeded."
+)
+
 END_CALL_SCHEMA: dict = {
     "type": "function",
     "function": {
@@ -108,7 +111,108 @@ END_CALL_SCHEMA: dict = {
     },
 }
 
-BRAIN_TOOL_SCHEMAS: list[dict] = [*TOOL_SCHEMAS, END_CALL_SCHEMA]
+LOOKUP_BOOKINGS_SCHEMA: dict = {
+    "type": "function",
+    "function": {
+        "name": "lookup_bookings",
+        "description": (
+            "Look up the caller's active upcoming appointments by phone "
+            "number. Call this first when the caller wants to cancel or "
+            "reschedule."
+        ),
+        "parameters": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "phone": {
+                    "type": "string",
+                    "description": (
+                        "Caller phone number; use the number they are calling "
+                        "from unless they say it is different"
+                    ),
+                },
+            },
+            "required": ["phone"],
+        },
+    },
+}
+
+CANCEL_APPOINTMENT_SCHEMA: dict = {
+    "type": "function",
+    "function": {
+        "name": "cancel_appointment",
+        "description": (
+            "Cancel an existing appointment after the caller confirmed which "
+            "appointment from lookup_bookings. Never read the booking id aloud."
+        ),
+        "parameters": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "phone": {"type": "string"},
+                "booking_id": {
+                    "type": "string",
+                    "description": "Exact booking_id returned by lookup_bookings",
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "Short reason from the caller",
+                },
+            },
+            "required": ["phone", "booking_id", "reason"],
+        },
+    },
+}
+
+RESCHEDULE_APPOINTMENT_SCHEMA: dict = {
+    "type": "function",
+    "function": {
+        "name": "reschedule_appointment",
+        "description": (
+            "Move an existing appointment to a new date and time after the "
+            "caller confirmed the appointment and the new slot."
+        ),
+        "parameters": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "phone": {"type": "string"},
+                "booking_id": {
+                    "type": "string",
+                    "description": "Exact booking_id returned by lookup_bookings",
+                },
+                "new_date": {
+                    "type": "string",
+                    "description": "YYYY-MM-DD in clinic timezone",
+                },
+                "new_start_time": {
+                    "type": "string",
+                    "description": "HH:MM 24-hour slot from check_availability",
+                },
+            },
+            "required": [
+                "phone",
+                "booking_id",
+                "new_date",
+                "new_start_time",
+            ],
+        },
+    },
+}
+
+BRAIN_TOOL_SCHEMAS: list[dict] = [
+    *TOOL_SCHEMAS,
+    LOOKUP_BOOKINGS_SCHEMA,
+    CANCEL_APPOINTMENT_SCHEMA,
+    RESCHEDULE_APPOINTMENT_SCHEMA,
+    END_CALL_SCHEMA,
+]
+
+_CHANGE_TOOLS = {
+    "lookup_bookings",
+    "cancel_appointment",
+    "reschedule_appointment",
+}
 
 _ID_FIELDS = ("booking_id", "callback_id")
 
@@ -169,6 +273,8 @@ class ConversationState:
     callback_logged: bool = False
     caller_phone: str | None = None
     booking_succeeded: bool = False
+    new_booking_created: bool = False
+    patient_name: str | None = None
 
 
 def _count_letters(text: str) -> int:
@@ -211,6 +317,40 @@ def _safe_arguments(arguments_json: str) -> dict:
     return parsed if isinstance(parsed, dict) else {}
 
 
+def _prepare_booking_arguments(
+    arguments_json: str, caller_phone: str | None
+) -> str:
+    """Clean the model's ``book_appointment`` arguments before dispatch.
+
+    The tool schema asks for ``time_slot`` in 24-hour ``HH:MM``, but models do
+    emit ``"4:00 PM"`` and sometimes leave ``phone_number``/``reason`` blank.
+    Fixing it here keeps ``clinic-bot`` from rejecting the payload with
+    ``invalid_time``/``invalid_phone`` and guarantees a non-empty service.
+    """
+    args = _safe_arguments(arguments_json)
+    if not args:
+        return arguments_json
+
+    phone = str(args.get("phone_number") or "").strip() or (
+        caller_phone or ""
+    ).strip()
+    if phone:
+        args["phone_number"] = phone
+
+    raw_slot = str(args.get("time_slot") or "").strip()
+    slot = to_hhmm(raw_slot)
+    if slot:
+        args["time_slot"] = slot
+
+    reason = str(args.get("reason") or "").strip()
+    if not reason:
+        reason = str(args.get("service") or "").strip() or DEFAULT_SERVICE
+    args["reason"] = reason
+    args.pop("service", None)
+
+    return json.dumps(args, ensure_ascii=False)
+
+
 def _end_call_reason(arguments_json: str) -> str:
     raw = _safe_arguments(arguments_json).get("reason")
     if not isinstance(raw, str) or not raw.strip():
@@ -218,31 +358,18 @@ def _end_call_reason(arguments_json: str) -> str:
     return raw.strip()[:40]
 
 
-def _tool_result_for_llm(result: dict) -> dict:
-    """Strip opaque identifiers: the model must never see or speak them."""
+def _tool_result_for_llm(result: dict, tool_name: str = "") -> dict:
+    """Strip opaque identifiers: the model must never see or speak them.
+
+    ``lookup_bookings`` is the one exception: the model needs the booking id to
+    call ``cancel_appointment``/``reschedule_appointment``, and the system
+    prompt forbids reading it aloud.
+    """
     if not isinstance(result, dict):
         return result
+    if tool_name == "lookup_bookings":
+        return result
     return {key: value for key, value in result.items() if key not in _ID_FIELDS}
-
-
-def _format_booking_date(raw: object) -> str:
-    """Render ``YYYY-MM-DD`` as ``DD Mon YYYY`` (e.g. ``12 Dec 2026``)."""
-    try:
-        day = date_type.fromisoformat(str(raw))
-    except (TypeError, ValueError):
-        return str(raw or "")
-    return f"{day.day:02d} {_MONTH_LABELS[day.month - 1]} {day.year}"
-
-
-def _format_booking_time(raw: object) -> str:
-    """Render ``HH:MM`` as 12-hour time without a leading zero."""
-    try:
-        value = time_type.fromisoformat(str(raw))
-    except (TypeError, ValueError):
-        return str(raw or "")
-    hour12 = value.hour % 12 or 12
-    suffix = "AM" if value.hour < 12 else "PM"
-    return f"{hour12}:{value.minute:02d} {suffix}"
 
 
 def _assistant_tool_calls_message(tool_call: LLMToolCall) -> dict:
@@ -291,13 +418,20 @@ class ReceptionistBrain:
         tools: ToolExecutor,
         cfg: ClinicConfig,
         clock: Clock,
-        clinic_bot_bridge: ClinicBotBridge | None = None,
+        store: BookingStore | None = None,
     ) -> None:
         self._llm = llm
         self._tools = tools
         self._cfg = cfg
         self._clock = clock
-        self._clinic_bot_bridge = clinic_bot_bridge
+        # The executor owns the same store; the optional kwarg keeps the
+        # cancel/reschedule tools explicit and testable in isolation.
+        self._store = store if store is not None else getattr(
+            tools, "_store", None
+        )
+        # A successful cancel/reschedule is also a confirmed outcome, so the
+        # claim guard must not swallow the spoken confirmation.
+        self._change_succeeded = False
 
     def _prompt_config(self) -> ClinicConfig:
         """Keep the live prompt on the Dero brand without changing health data."""
@@ -324,31 +458,81 @@ class ReceptionistBrain:
         result: dict,
         arguments_json: str,
     ) -> None:
-        """Fire the Clinic-Bot notification only after the store confirmed."""
+        """Record a confirmed booking; the store already notified clinic-bot."""
         if not isinstance(result, dict) or not result.get("ok"):
             return
         state.booking_succeeded = True
+        state.new_booking_created = True
+        args = _safe_arguments(arguments_json)
+        patient_name = str(args.get("patient_name") or "").strip()
+        if patient_name:
+            state.patient_name = patient_name
 
-        bridge = self._clinic_bot_bridge
-        if bridge is None:
-            return
+    async def _execute_change_tool(
+        self,
+        name: str,
+        arguments_json: str,
+        state: ConversationState,
+    ) -> dict:
+        """Run a cancel/reschedule lookup against the single-writer store."""
+        store = self._store
+        if store is None:
+            return {"ok": False, "error": "store_unavailable"}
 
         args = _safe_arguments(arguments_json)
-        phone = normalize_indian_phone(str(args.get("phone_number") or ""))
+        raw_phone = str(args.get("phone") or state.caller_phone or "")
+        phone = normalize_indian_phone(raw_phone)
         if not phone:
-            logger.warning("clinic_bot_failed reason=invalid_phone")
-            return
+            return {"ok": False, "error": "invalid_phone"}
+
         try:
-            bridge.fire_booking(
-                patient_name=str(args.get("patient_name") or ""),
-                phone=phone,
-                booking_id=str(result.get("booking_id") or ""),
-                treatment=str(args.get("reason") or "Consultation"),
-                date_str=_format_booking_date(result.get("date")),
-                time_str=_format_booking_time(result.get("time")),
+            if name == "lookup_bookings":
+                result = await store.lookup_bookings(phone=phone)
+                if result.get("ok") and not state.patient_name:
+                    for booking in result.get("bookings") or []:
+                        found = str(booking.get("patient_name") or "").strip()
+                        if found:
+                            state.patient_name = found
+                            break
+                return result
+
+            booking_id = str(args.get("booking_id") or "").strip()
+            if not booking_id:
+                return {"ok": False, "error": "invalid_booking_id"}
+
+            if name == "cancel_appointment":
+                return await store.cancel_appointment(
+                    phone=phone,
+                    booking_id=booking_id,
+                    reason=str(args.get("reason") or "caller requested"),
+                )
+
+            if name == "reschedule_appointment":
+                return await store.reschedule_appointment(
+                    phone=phone,
+                    booking_id=booking_id,
+                    new_date=str(args.get("new_date") or ""),
+                    new_start_time=str(args.get("new_start_time") or ""),
+                )
+        except BookingStoreError as exc:
+            logger.warning(
+                "appointment_tool_failed tool=%s code=%s",
+                name,
+                getattr(exc, "code", "store_error"),
             )
-        except Exception:  # noqa: BLE001 - notifications never break a turn
-            logger.warning("clinic_bot_failed reason=schedule_error")
+            return {
+                "ok": False,
+                "error": getattr(exc, "code", "store_unavailable"),
+            }
+        except Exception as exc:  # noqa: BLE001 - never break the turn
+            logger.warning(
+                "appointment_tool_failed tool=%s error=%s",
+                name,
+                type(exc).__name__,
+            )
+            return {"ok": False, "error": "store_unavailable"}
+
+        return {"ok": False, "error": "unknown_tool"}
 
     # ---- session lifecycle -------------------------------------------
     def start(self, state: ConversationState) -> None:
@@ -364,7 +548,7 @@ class ReceptionistBrain:
         cleaned = re.sub(MARKDOWN_STRIP_RE, "", sentence).strip()
         if not cleaned:
             return None
-        if not self._tools.successful_booking_ids:
+        if not self._tools.successful_booking_ids and not self._change_succeeded:
             for pattern in BOOKING_CLAIM_PATTERNS:
                 if re.search(pattern, cleaned):
                     logger.warning("booking_claim_blocked")
@@ -397,6 +581,9 @@ class ReceptionistBrain:
             )
         turn_notes.append({"role": "system", "content": CONVERSATIONAL_STYLE})
         turn_notes.append({"role": "system", "content": CALL_ENDING_RULES})
+        turn_notes.append(
+            {"role": "system", "content": APPOINTMENT_CHANGES_RULES}
+        )
 
         system_msg = {
             "role": "system",
@@ -483,41 +670,62 @@ class ReceptionistBrain:
                                 )
                                 break
                             if chunk.name == "book_appointment":
+                                booking_args = _prepare_booking_arguments(
+                                    chunk.arguments_json,
+                                    state.caller_phone,
+                                )
                                 task = asyncio.ensure_future(
                                     self._tools.execute(
-                                        chunk.name, chunk.arguments_json
+                                        chunk.name, booking_args
                                     )
                                 )
                                 try:
                                     result = await asyncio.shield(task)
                                     self._after_booking(
-                                        state, result, chunk.arguments_json
+                                        state, result, booking_args
                                     )
                                 except asyncio.CancelledError:
                                     # The booking must finish; commit its
                                     # result, then let the cancellation out.
                                     result = await task
                                     self._after_booking(
-                                        state, result, chunk.arguments_json
+                                        state, result, booking_args
                                     )
                                     turn_msgs.append(
                                         _tool_result_message(
                                             chunk.id,
-                                            _tool_result_for_llm(result),
+                                            _tool_result_for_llm(
+                                                result, chunk.name
+                                            ),
                                         )
                                     )
                                     raise
+                            elif chunk.name in _CHANGE_TOOLS:
+                                result = await self._execute_change_tool(
+                                    chunk.name,
+                                    chunk.arguments_json,
+                                    state,
+                                )
                             else:
                                 result = await self._tools.execute(
                                     chunk.name, chunk.arguments_json
                                 )
+
+                            if (
+                                chunk.name in _CHANGE_TOOLS
+                                and chunk.name != "lookup_bookings"
+                                and isinstance(result, dict)
+                                and result.get("ok")
+                            ):
+                                self._change_succeeded = True
 
                             duration_ms = (
                                 time.perf_counter() - started
                             ) * 1000
                             turn_msgs.append(
                                 _tool_result_message(
-                                    chunk.id, _tool_result_for_llm(result)
+                                    chunk.id,
+                                    _tool_result_for_llm(result, chunk.name),
                                 )
                             )
                             if (

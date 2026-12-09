@@ -19,19 +19,22 @@ class ConfigError(Exception):
 
 
 class IntegrationSettings(BaseSettings):
-    """Optional Railway integration settings with safe, never-raising defaults.
+    """Railway integration settings with safe, never-raising defaults.
 
-    Blank values simply disable the corresponding integration; they are not a
-    configuration error. Google credentials may be supplied inline through
-    ``GOOGLE_CREDENTIALS_JSON`` so Railway deployments do not need a file.
+    ``CLINIC_BOT_URL`` points at the single-writer Clinic-Bot service and
+    ``INTERNAL_API_KEY`` authenticates every internal request. Blank values
+    simply leave the store disabled; they are not a configuration error, so the
+    voice agent can boot on Railway with only these two variables.
     """
 
     model_config = SettingsConfigDict(
         env_file=".env", env_file_encoding="utf-8", extra="ignore"
     )
 
-    CLINIC_BOT_URL: str = ""
+    CLINIC_BOT_URL: str = "https://clinic-bot.up.railway.app"
     INTERNAL_API_KEY: str = ""
+    # Optional legacy Google credential blob. It is never required and is only
+    # read by the retired GoogleBookingStore for backwards compatibility.
     GOOGLE_CREDENTIALS_JSON: str = ""
 
     @property

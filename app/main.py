@@ -13,7 +13,8 @@ from fastapi.responses import JSONResponse
 from starlette.staticfiles import StaticFiles
 
 from app import __version__
-from app.booking.base import build_booking_store
+from app.booking.clinic_bot_store import ClinicBotStore
+from app.booking.memory_store import InMemoryBookingStore
 from app.brain.llm import GroqLLMClient
 from app.brain.receptionist import ReceptionistBrain
 from app.brain.tools import ToolExecutor
@@ -24,7 +25,6 @@ from app.config import (
     IntegrationSettings,
     load_clinic_config,
 )
-from app.notifications.clinic_bot import ClinicBotBridge
 from app.pipeline.metrics import MetricsSink
 from app.pipeline.orchestrator import VoiceSession
 from app.settings import Settings, get_settings
@@ -70,22 +70,39 @@ def _build_tts(
 
 
 def _validate_startup(settings: Settings) -> None:
-    """Fail fast when the configured store is missing what it needs.
+    """Reject a legacy Google store that is not fully provisioned.
 
-    No network calls are made here; only local file existence is checked, and
-    inline ``GOOGLE_CREDENTIALS_JSON`` replaces the file on Railway.
+    The production store is now the Railway ``clinic-bot`` single writer, so
+    Google credentials are never required. If Railway still carries a stale
+    ``BOOKING_STORE=google``, the presence of ``INTERNAL_API_KEY`` in the real
+    process environment keeps startup clean and routes traffic to clinic-bot.
+    ``BOOKING_STORE=memory`` remains available for offline prompt tests.
     """
-    if settings.booking_store == "google":
-        if not settings.google_sheet_id:
-            raise ConfigError(
-                "GOOGLE_SHEET_ID must be set when BOOKING_STORE=google"
-            )
-        integration = IntegrationSettings()
-        if not integration.GOOGLE_CREDENTIALS_JSON.strip():
-            if not settings.google_service_account_file.exists():
-                raise ConfigError(
-                    f"service account file not found: {settings.google_service_account_file}"
-                )
+    if settings.booking_store != "google":
+        return
+    if "booking_store" not in settings.model_fields_set:
+        return
+    if os.getenv("INTERNAL_API_KEY", "").strip():
+        return
+    if settings.google_sheet_id and settings.google_service_account_file.exists():
+        return
+    raise ConfigError(
+        "BOOKING_STORE=google is no longer supported; use "
+        "clinic_bot (default) or memory"
+    )
+
+
+def _build_store(settings: Settings, cfg: ClinicConfig):
+    """Return the single-writer store, or the offline memory store in tests."""
+    clock = SystemClock(ZoneInfo(CLINIC_TZ))
+    if settings.booking_store == "memory":
+        return InMemoryBookingStore(cfg, clock)
+    integration = IntegrationSettings()
+    return ClinicBotStore(
+        base_url=integration.clinic_bot_url,
+        internal_api_key=integration.internal_api_key,
+        cfg=cfg,
+    )
 
 
 def _configure_logging(settings: Settings) -> None:
@@ -118,29 +135,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     _validate_startup(settings)
     _configure_logging(settings)
     metrics = MetricsSink(settings.latency_log_path)
-    integration = IntegrationSettings()
-    clinic_bot_bridge = ClinicBotBridge(
-        base_url=integration.CLINIC_BOT_URL,
-        internal_api_key=integration.INTERNAL_API_KEY,
-    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> Any:
-        # Milestone 4: load the filler bank + shared booking store for sessions.
-        app.state.store = build_booking_store(
-            settings, cfg, SystemClock(ZoneInfo(CLINIC_TZ))
-        )
+        # Milestone 4: load the filler bank + shared single-writer store.
+        app.state.store = _build_store(settings, cfg)
         app.state.fillers = FillerBank(STATIC_AUDIO_DIR, BROWSER_OUTPUT)
         app.state.fillers.load([filler.id for filler in cfg.fillers])
         for filler_id in CHECKING_FILLER_IDS:
             if filler_path(STATIC_AUDIO_DIR, filler_id, BROWSER_OUTPUT).exists():
                 app.state.fillers.load([filler_id])
         yield
-        bridge = getattr(app.state, "clinic_bot_bridge", None)
-        if bridge is not None:
-            await bridge.drain()
         store = getattr(app.state, "store", None)
         if store is not None:
+            await store.drain()
             await store.aclose()
 
     app = FastAPI(
@@ -151,7 +159,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = settings
     app.state.cfg = cfg
     app.state.metrics = metrics
-    app.state.clinic_bot_bridge = clinic_bot_bridge
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
@@ -159,7 +166,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "status": "ok",
             "version": __version__,
             "clinic": cfg.clinic.name,
-            "store": settings.booking_store,
+            "store": (
+                "memory"
+                if settings.booking_store == "memory"
+                else "clinic_bot"
+            ),
         }
 
     @app.get("/health/ready")
@@ -167,11 +178,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         problems: list[str] = []
         if cfg is None:  # defensive; load_clinic_config always returns or raises
             problems.append("config_not_loaded")
-        if settings.booking_store == "google":
-            if not settings.google_sheet_id:
-                problems.append("google_sheet_id_missing")
-            if not settings.google_service_account_file.exists():
-                problems.append("service_account_file_missing")
 
         if not problems:
             missing_fillers = [
@@ -202,7 +208,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             executor,
             state.cfg,
             SystemClock(ZoneInfo(CLINIC_TZ)),
-            clinic_bot_bridge=state.clinic_bot_bridge,
+            store=state.store,
         )
         transport = BrowserWebSocketTransport(
             websocket,
@@ -227,7 +233,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             metrics=state.metrics,
             session_id=session_id,
             max_session_s=state.settings.max_session_seconds,
-            clinic_bot_bridge=state.clinic_bot_bridge,
+            store=state.store,
         )
         try:
             await session.run()

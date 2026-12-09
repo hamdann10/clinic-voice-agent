@@ -17,8 +17,8 @@ from app.brain.receptionist import (
     ConversationState,
     ReceptionistBrain,
 )
+from app.booking.base import BookingStore
 from app.config import ClinicConfig
-from app.notifications.clinic_bot import ClinicBotBridge
 from app.pipeline.metrics import MetricsSink, TurnMetrics
 from app.speech.audio_format import AudioFormat
 from app.speech.filler import FillerBank
@@ -116,6 +116,15 @@ class VoiceSession:
     CHECKING_CLIP_IDS: tuple[str, ...] = tuple(
         f"checking_{index}" for index in range(1, 6)
     )
+    # Ceiling for the first PCM chunk, measured from the first text queued into
+    # TTS -- never from turn start, so a slow tool call cannot consume it.
+    # Vendors may enforce a stricter internal limit (Sarvam/ElevenLabs: 8 s).
+    FIRST_AUDIO_TIMEOUT_S: float = 12.0
+    # Tools whose backend write takes 5-8 s: reassure the caller immediately.
+    SLOW_WRITE_TOOLS: tuple[str, ...] = (
+        "book_appointment",
+        "reschedule_appointment",
+    )
 
     def __init__(
         self,
@@ -128,7 +137,7 @@ class VoiceSession:
         metrics: MetricsSink,
         session_id: str,
         max_session_s: int,
-        clinic_bot_bridge: ClinicBotBridge | None = None,
+        store: BookingStore | None = None,
     ) -> None:
         self.transport = transport
         self._stt_factory = stt_factory
@@ -139,7 +148,7 @@ class VoiceSession:
         self.metrics_sink = metrics
         self.session_id = session_id
         self.max_session_s = max_session_s
-        self._clinic_bot_bridge = clinic_bot_bridge
+        self._store = store
         self._user_turns = 0
         self._booking_succeeded = False
         self._unbooked_reported = False
@@ -392,10 +401,26 @@ class VoiceSession:
         self._state = "thinking"
         await self.transport.send_event(ServerState(state="thinking"))
         tts_queue: asyncio.Queue[str | None] = asyncio.Queue()
-        tts_task = asyncio.create_task(self._run_tts(turn_id, tts_queue, metrics))
-        self._tts_task = tts_task
+        tts_task: asyncio.Task | None = None
         tech_error_text = self.cfg.filler_text("tech_error")
         tts_buffer = ""
+
+        def ensure_tts_task() -> None:
+            """Open the TTS stream only when real text exists.
+
+            Starting it at turn start let a 7 s ``book_appointment`` run inside
+            the vendor's first-audio countdown, which surfaced as
+            ``tts_error code=first_audio_timeout``. Text never flows before a
+            tool finishes in a tool-first turn, so the countdown now always
+            begins after the write, when synthesis can actually produce audio.
+            """
+            nonlocal tts_task
+            if tts_task is not None:
+                return
+            tts_task = asyncio.create_task(
+                self._run_tts(turn_id, tts_queue, metrics)
+            )
+            self._tts_task = tts_task
 
         async def queue_text(text: str, *, flush: bool = False) -> None:
             nonlocal tts_buffer
@@ -407,6 +432,8 @@ class VoiceSession:
             if flush and tts_buffer.strip():
                 sentences.append(tts_buffer.strip())
                 tts_buffer = ""
+            if sentences:
+                ensure_tts_task()
             for sentence in sentences:
                 if metrics.t_first_text_queued is None:
                     metrics.t_first_text_queued = time.perf_counter()
@@ -438,15 +465,23 @@ class VoiceSession:
                     await self.transport.send_event(
                         ServerTool(name=event.name, status="started")
                     )
-                    if metrics.t_first_text_queued is None:
-                        if event.name == "check_availability":
-                            await self._play_pcm(
-                                turn_id, self._next_checking_clip()
-                            )
-                        elif event.name == "book_appointment":
-                            await self._play_pcm(
-                                turn_id, self.fillers.get("booking")
-                            )
+                    if event.name in self.SLOW_WRITE_TOOLS:
+                        # A booking/reschedule write takes 5-8 s. Play a
+                        # micro-filler at once so the caller never sits in
+                        # silence; it queues behind any sentence already sent.
+                        clip = (
+                            self.fillers.get("booking")
+                            if event.name == "book_appointment"
+                            else self._next_checking_clip()
+                        )
+                        await self._play_pcm(turn_id, clip)
+                    elif (
+                        event.name == "check_availability"
+                        and metrics.t_first_text_queued is None
+                    ):
+                        await self._play_pcm(
+                            turn_id, self._next_checking_clip()
+                        )
                 elif isinstance(event, BrainToolFinished):
                     if event.name == "book_appointment" and event.result.get("ok"):
                         self._booking_succeeded = True
@@ -484,12 +519,13 @@ class VoiceSession:
                         )
                     )
                     await tts_queue.put(None)
-            await tts_task
+            if tts_task is not None:
+                await tts_task
             await self.transport.send_event(metrics.to_event())
             if self._hangup_requested:
                 await self._shielded_terminate(turn_id, self._hangup_reason)
         finally:
-            if not tts_task.done():
+            if tts_task is not None and not tts_task.done():
                 tts_task.cancel()
                 try:
                     await tts_task
@@ -510,8 +546,25 @@ class VoiceSession:
                     return
                 yield item
 
+        # The countdown below starts at the first text chunk, never at turn
+        # start, so LLM/tool latency can never trip first_audio_timeout.
+        stream = self._tts_client.synthesize_stream(text_chunks()).__aiter__()
+        first_audio_pending = True
         try:
-            async for pcm in self._tts_client.synthesize_stream(text_chunks()):
+            while True:
+                try:
+                    if first_audio_pending:
+                        async with asyncio.timeout(
+                            self.FIRST_AUDIO_TIMEOUT_S
+                        ):
+                            pcm = await stream.__anext__()
+                    else:
+                        pcm = await stream.__anext__()
+                except StopAsyncIteration:
+                    break
+                except TimeoutError as exc:
+                    raise TTSError("first_audio_timeout") from exc
+                first_audio_pending = False
                 if metrics.t_tts_first_audio is None:
                     metrics.t_tts_first_audio = time.perf_counter()
                 self._audio_bytes[turn_id] = (
@@ -640,25 +693,52 @@ class VoiceSession:
             pass
 
     async def _report_unbooked_call(self) -> None:
-        """Report a real conversation that ended without a booking, once."""
+        """Report a real conversation that ended without a new booking, once.
+
+        Inquiry, callback, cancel, reschedule and dropped calls all count as
+        unbooked so the Weekly Clinic Report call metrics stay accurate.
+        """
         if self._unbooked_reported:
             return
         self._unbooked_reported = True
         if self._user_turns < 1:
             return
-        bridge = self._clinic_bot_bridge
-        if bridge is None:
+        store = self._store
+        if store is None:
             return
+
         state = self._conversation_state
         if self._booking_succeeded:
             return
-        if state is not None and state.booking_succeeded:
-            return
-        phone = self.caller_phone or (state.caller_phone if state else None)
+        if state is not None:
+            if getattr(state, "new_booking_created", False):
+                return
+            if getattr(state, "booking_succeeded", False):
+                return
+
+        phone = self.caller_phone or (
+            getattr(state, "caller_phone", None) if state else None
+        )
         if not phone:
             return
-        logger.info("clinic_bot_unbooked_scheduled session_id=%s", self.session_id)
-        bridge.fire_unbooked_call(phone=phone)
+        patient_name = (
+            getattr(state, "patient_name", "") if state else ""
+        ) or ""
+
+        try:
+            store.fire_unbooked_call(
+                phone=phone, patient_name=patient_name
+            )
+        except Exception as exc:  # noqa: BLE001 - cleanup never breaks
+            logger.warning(
+                "unbooked_call_failed session_id=%s error=%s",
+                self.session_id,
+                type(exc).__name__,
+            )
+            return
+        logger.info(
+            "unbooked_call_scheduled session_id=%s", self.session_id
+        )
 
     async def _reconnect_stt(self) -> bool:
         old = self._stt_client

@@ -7,10 +7,11 @@ behaviour can be tested without a browser or a phone call.
 
 Usage:
     python -m app.cli.chat_test
-    python -m app.cli.chat_test --caller-phone +919812345678 --store memory
+    python -m app.cli.chat_test --caller-phone +919812345678 --store clinic_bot
 
-``--store`` defaults to ``memory`` so prompt testing never writes to Google
-Calendar or Sheets. Commands: ``quit``, ``exit``, ``:q``, EOF, Ctrl-C.
+``--store`` defaults to ``memory`` so prompt testing never touches Railway.
+``--store clinic_bot`` sends real HTTPS calls to ``CLINIC_BOT_URL``.
+Commands: ``quit``, ``exit``, ``:q``, EOF, Ctrl-C.
 """
 
 from __future__ import annotations
@@ -23,7 +24,8 @@ import traceback
 import uuid
 from zoneinfo import ZoneInfo
 
-from app.booking.base import build_booking_store
+from app.booking.clinic_bot_store import ClinicBotStore
+from app.booking.memory_store import InMemoryBookingStore
 from app.booking.models import BookingStoreError
 from app.brain.llm import GroqLLMClient
 from app.brain.receptionist import (
@@ -42,7 +44,6 @@ from app.config import (
     IntegrationSettings,
     load_clinic_config,
 )
-from app.notifications.clinic_bot import ClinicBotBridge
 from app.settings import Settings
 
 DEFAULT_CALLER_PHONE = "+919876543210"
@@ -67,20 +68,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--store",
-        choices=("memory", "google"),
+        choices=("memory", "clinic_bot"),
         default="memory",
         help=(
-            "booking store to use; memory (default) keeps test turns out of "
-            "Google Calendar/Sheets"
-        ),
-    )
-    parser.add_argument(
-        "--notify-bridge",
-        action="store_true",
-        default=False,
-        help=(
-            "send booking/unbooked notifications to Clinic-Bot (default: off "
-            "so local prompt testing never pollutes Railway stats)"
+            "booking store to use; memory (default) is fully offline, "
+            "clinic_bot sends real HTTPS calls to CLINIC_BOT_URL"
         ),
     )
     return parser
@@ -165,22 +157,27 @@ async def _run_turn(
 async def _run(args: argparse.Namespace, settings: Settings) -> int:
     cfg: ClinicConfig = load_clinic_config(settings.clinic_config_path)
     clock = SystemClock(ZoneInfo(cfg.clinic.timezone))
-    store = build_booking_store(settings, cfg, clock)
+    if args.store == "clinic_bot":
+        integration = IntegrationSettings()
+        if not integration.internal_api_key:
+            raise ConfigError(
+                "INTERNAL_API_KEY must be set for --store clinic_bot"
+            )
+        store = ClinicBotStore(
+            base_url=integration.clinic_bot_url,
+            internal_api_key=integration.internal_api_key,
+            cfg=cfg,
+        )
+    else:
+        store = InMemoryBookingStore(cfg, clock)
     session_id = uuid.uuid4().hex[:12]
     tools = ToolExecutor(store, cfg, clock, session_id)
-    bridge: ClinicBotBridge | None = None
-    if getattr(args, "notify_bridge", False):
-        integration = IntegrationSettings()
-        bridge = ClinicBotBridge(
-            base_url=integration.CLINIC_BOT_URL,
-            internal_api_key=integration.INTERNAL_API_KEY,
-        )
     brain = ReceptionistBrain(
         GroqLLMClient(settings),
         tools,
         cfg,
         clock,
-        clinic_bot_bridge=bridge,
+        store=store,
     )
     # Mirrors BrowserWebSocketTransport: blank caller IDs become None.
     caller_phone = (args.caller_phone or "").strip() or None
@@ -193,7 +190,7 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
         brain.start(state)
         print(f"ASSISTANT: {cfg.greeting_ml}")
         print(
-            f"store={settings.booking_store} "
+            f"store={args.store} "
             f"caller={caller_phone or 'unknown'}"
         )
         print("Type a line and press Enter; quit / exit / Ctrl-C ends.")
@@ -213,8 +210,8 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
                 break
         return 0
     finally:
-        if bridge is not None:
-            await bridge.drain()
+        # Let fire-and-forget unbooked-call logging finish before exit.
+        await store.drain()
         await store.aclose()
 
 
@@ -230,7 +227,7 @@ def main(argv: list[str] | None = None) -> int:
     _ensure_utf8_stdout()
     args = build_parser().parse_args(argv)
     try:
-        settings = Settings(booking_store=args.store)
+        settings = Settings()
         return asyncio.run(_run(args, settings))
     except (BookingStoreError, ConfigError) as exc:
         print(json.dumps(_error_payload(exc), ensure_ascii=False))
