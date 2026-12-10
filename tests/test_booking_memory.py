@@ -81,5 +81,5 @@ async def test_get_availability_lists_slots(memory_store):
     result = await memory_store.get_availability(
         AvailabilityQuery(date=date(2026, 11, 25), doctor_id="dr_anil")
     )
-    assert len(result.slots) == 28
+    assert len(result.slots) == 36
     assert result.reason_if_empty is None

@@ -13,7 +13,7 @@ from app.booking.slots import (
 def test_wednesday_dr_anil_full_grid(cfg, fixed_clock):
     doctor = cfg.resolve_doctor("dr_anil")
     slots = compute_free_slots(date(2026, 11, 25), doctor, cfg, [], fixed_clock.now())
-    assert len(slots) == 28
+    assert len(slots) == 36
     assert slots[0].start == time(9, 0)
     assert slots[-1].start == time(18, 45)
 
@@ -52,7 +52,7 @@ def test_busy_interval_removes_two_slots(cfg, fixed_clock):
     starts = [slot.start for slot in slots]
     assert time(9, 0) not in starts
     assert time(9, 15) not in starts
-    assert len(slots) == 26
+    assert len(slots) == 34
 
 
 def test_doctor_override_hours_closes_tuesday(cfg, fixed_clock):
@@ -77,4 +77,4 @@ def test_pick_offer_slots_first_middle_last(cfg, fixed_clock):
     doctor = cfg.resolve_doctor("dr_anil")
     slots = compute_free_slots(date(2026, 11, 25), doctor, cfg, [], fixed_clock.now())
     picked = pick_offer_slots(slots, 3)
-    assert [slot.start for slot in picked] == [time(9, 0), time(12, 30), time(18, 45)]
+    assert [slot.start for slot in picked] == [time(9, 0), time(14, 30), time(18, 45)]

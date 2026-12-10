@@ -1,22 +1,23 @@
 {
   "clinic": {
-    "name": "Sree Clinic",
-    "name_ml": "ശ്രീ ക്ലിനിക്",
+    "name": "Dero Skin Clinic",
+    "name_ml": "ഡെറോ സ്കിൻ ക്ലിനിക്",
     "receptionist_name_ml": "മീര",
     "timezone": "Asia/Kolkata",
-    "address_ml": "MG Road, കോട്ടയം"
+    "address_ml": "എടപ്പള്ളി, കൊച്ചി"
   },
   "slot_minutes": 15,
   "booking_horizon_days": 14,
   "min_lead_minutes": 30,
   "max_slots_offered": 3,
+  "default_service": "Skin Consultation",
   "working_hours": {
-    "mon": [["09:00", "13:00"], ["16:00", "19:00"]],
-    "tue": [["09:00", "13:00"], ["16:00", "19:00"]],
-    "wed": [["09:00", "13:00"], ["16:00", "19:00"]],
-    "thu": [["09:00", "13:00"], ["16:00", "19:00"]],
-    "fri": [["09:00", "13:00"], ["16:00", "19:00"]],
-    "sat": [["09:00", "13:00"]],
+    "mon": [["09:00", "13:00"], ["14:00", "19:00"]],
+    "tue": [["09:00", "13:00"], ["14:00", "19:00"]],
+    "wed": [["09:00", "13:00"], ["14:00", "19:00"]],
+    "thu": [["09:00", "13:00"], ["14:00", "19:00"]],
+    "fri": [["09:00", "13:00"], ["14:00", "19:00"]],
+    "sat": [["09:00", "13:00"], ["14:00", "19:00"]],
     "sun": []
   },
   "holidays": ["2026-12-25"],
@@ -25,9 +26,9 @@
       "id": "dr_anil",
       "display_name": "Dr. Anil Kumar",
       "display_name_ml": "ഡോക്ടർ അനിൽ കുമാർ",
-      "specialty": "General Physician",
-      "specialty_ml": "ജനറൽ ഫിസിഷ്യൻ",
-      "aliases": ["anil", "anil kumar", "അനിൽ", "അനിൽ കുമാർ", "general"],
+      "specialty": "Dermatologist",
+      "specialty_ml": "ഡെർമറ്റോളജിസ്റ്റ്",
+      "aliases": ["anil", "anil kumar", "അനിൽ", "അനിൽ കുമാർ", "skin", "skin doctor", "dermatologist", "ചർമ്മം"],
       "calendar_id": "50c356038a0dd3159e06ea1b428bf023d7252c9e5df07647d20438709fceaed8@group.calendar.google.com",
       "working_hours": null
     },
@@ -35,20 +36,54 @@
       "id": "dr_lakshmi",
       "display_name": "Dr. Lakshmi Nair",
       "display_name_ml": "ഡോക്ടർ ലക്ഷ്മി നായർ",
-      "specialty": "Paediatrician",
-      "specialty_ml": "കുട്ടികളുടെ ഡോക്ടർ",
-      "aliases": ["lakshmi", "lakshmi nair", "ലക്ഷ്മി", "child", "kids", "കുട്ടി"],
+      "specialty": "Dermatologist",
+      "specialty_ml": "ഡെർമറ്റോളജിസ്റ്റ്",
+      "aliases": ["lakshmi", "lakshmi nair", "ലക്ഷ്മി", "skin", "acne", "laser", "dermatologist"],
       "calendar_id": "50c356038a0dd3159e06ea1b428bf023d7252c9e5df07647d20438709fceaed8@group.calendar.google.com",
       "working_hours": { "mon": [["10:00", "13:00"]], "wed": [["10:00", "13:00"]], "fri": [["16:00", "19:00"]] }
     }
   ],
-  "keyterms": ["Dero Skin Clinic", "ഡെറോ സ്കിൻ ക്ലിനിക്", "Anil Kumar", "Lakshmi Nair", "appointment", "paediatrician"],
+  "keyterms": ["Dero Skin Clinic", "Edappally", "Kochi"],
+  "knowledge_base": [
+    {
+      "category": "General",
+      "topic": "Clinic Overview",
+      "details": "Dero Skin Clinic is a dermatologist-led skin, laser, and hair clinic in Edappally, Kochi. Open Mon–Sat, 9:30 AM to 7:00 PM.",
+      "price_range": "",
+      "downtime": "None",
+      "active": true
+    },
+    {
+      "category": "Laser Treatment",
+      "topic": "Laser Comfort & Pain",
+      "details": "Most patients feel only mild warmth or a light snapping sensation. We apply medical numbing cream beforehand and use cooling tips for maximum comfort.",
+      "price_range": "",
+      "downtime": "None",
+      "active": true
+    },
+    {
+      "category": "Skin Treatment",
+      "topic": "Acne & Scar Care",
+      "details": "Treatment plans combine medical skincare, chemical peels, or fractional laser depending on skin type after an in-clinic dermatologist check.",
+      "price_range": "",
+      "downtime": "Varies by treatment",
+      "active": true
+    },
+    {
+      "category": "General",
+      "topic": "Fee & Pricing Queries",
+      "details": "Treatment pricing depends on skin area and sessions needed after assessment. Never guess or quote a consultation fee—invite the patient to book a visit or request a callback.",
+      "price_range": "",
+      "downtime": "None",
+      "active": true
+    }
+  ],
   "speech": {
     "language_code": "ml-IN",
     "stt_model": "saaras:v4",
     "stt_mode": "codemix",
     "stt_stream_type": "fast",
-    "stt_silence_duration_ms": 700,
+    "stt_silence_duration_ms": 600,
     "stt_min_speech_duration_ms": 250,
     "stt_vad_threshold": 0.3,
     "tts_model": "bulbul:v3",

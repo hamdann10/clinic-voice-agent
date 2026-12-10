@@ -102,6 +102,17 @@ class ClinicInfo(BaseModel):
         return value
 
 
+class KnowledgeBaseEntry(BaseModel):
+    """One row of the clinic's ``Clinic_KB`` sheet, embedded read-only."""
+
+    category: str = ""
+    topic: str
+    details: str
+    price_range: str = ""
+    downtime: str = ""
+    active: bool = True
+
+
 class Doctor(BaseModel):
     id: str = Field(pattern=r"^[a-z0-9_]{2,40}$")
     display_name: str
@@ -148,10 +159,12 @@ class ClinicConfig(BaseModel):
     booking_horizon_days: int = Field(ge=1, le=60)
     min_lead_minutes: int = Field(ge=0, le=240)
     max_slots_offered: int = Field(ge=1, le=5)
+    default_service: str = Field(default="Skin Consultation", min_length=1)
     working_hours: dict[Weekday, list[HourWindow]]
     holidays: list[date]
     doctors: list[Doctor] = Field(min_length=1)
     keyterms: list[str] = Field(max_length=50)
+    knowledge_base: list[KnowledgeBaseEntry] = Field(default_factory=list)
     speech: SpeechConfig
     greeting_ml: str
     fillers: list[FillerPhrase]

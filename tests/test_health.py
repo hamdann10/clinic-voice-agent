@@ -16,7 +16,7 @@ def test_health(settings_memory):
     assert body["status"] == "ok"
     assert body["store"] == "memory"
     assert body["version"] == "0.1.0"
-    assert body["clinic"] == "Sree Clinic"
+    assert body["clinic"] == "Dero Skin Clinic"
 
 
 def test_health_ready_memory(settings_memory):

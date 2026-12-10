@@ -43,7 +43,7 @@ TIMEOUT_S = 10.0
 CLINIC_TZ = "Asia/Kolkata"
 # clinic-bot defaults a blank service to this value; send it ourselves so the
 # payload always carries a non-empty service string.
-DEFAULT_SERVICE = "General Consultation"
+DEFAULT_SERVICE = "Skin Consultation"
 BOOKING_PATH = "/internal/voice-booking"
 CANCEL_PATH = "/internal/voice-cancel"
 RESCHEDULE_PATH = "/internal/voice-reschedule"
@@ -317,10 +317,17 @@ class ClinicBotStore(BookingStore):
         data: dict = {}
         try:
             parsed = response.json()
-            if isinstance(parsed, dict):
-                data = parsed
         except ValueError:
-            data = {}
+            logger.warning(
+                "clinic_bot_unavailable path=%s error=invalid_json", path
+            )
+            return _error_payload("backend_unavailable")
+        if not isinstance(parsed, dict):
+            logger.warning(
+                "clinic_bot_unavailable path=%s error=invalid_json_shape", path
+            )
+            return _error_payload("backend_unavailable")
+        data = parsed
 
         suggested = _extract_suggested_times(
             data.get("suggested_slots")
@@ -517,7 +524,11 @@ class ClinicBotStore(BookingStore):
         resolved_service = (
             (service or "").strip()
             or (notes or "").strip()
-            or DEFAULT_SERVICE
+            or (
+                self._cfg.default_service
+                if self._cfg is not None
+                else DEFAULT_SERVICE
+            )
         )
         resolved_time = to_hhmm(start_time) or str(start_time or "").strip()
         payload = {
@@ -816,10 +827,12 @@ class ClinicBotStore(BookingStore):
     async def book(self, req: BookingRequest) -> BookingResult:
         doctor = self._doctor(req.doctor_id)
         # The caller's stated treatment is the closest match to the Services
-        # tab entry clinic-bot canonicalizes; the doctor specialty is the
+        # tab entry clinic-bot canonicalizes; the clinic default is the
         # fallback when the caller gave no reason.
         service = (req.reason or "").strip() or (
-            doctor.specialty if doctor else ""
+            self._cfg.default_service
+            if self._cfg is not None
+            else DEFAULT_SERVICE
         )
         data = await self.book_appointment(
             phone=req.phone_number,
