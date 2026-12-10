@@ -65,20 +65,29 @@ async def collect(brain, state, user_text):
     return [event async for event in brain.respond(state, user_text)]
 
 
-def test_system_prompt_has_short_human_booking_rules(cfg, fixed_clock):
+def test_system_prompt_collects_name_without_speaking_it(cfg, fixed_clock):
     prompt = build_system_prompt(cfg, fixed_clock.now())
 
-    assert "12-18 words max" in prompt
-    assert "Never check again and never repeat it is free" in prompt
-    assert "ഫോൺ നമ്പർ ഒന്ന് പറയാമോ?" in prompt
+    assert "NEVER say, repeat, or read back the caller's name" in prompt
+    assert "book_appointment.patient_name" in prompt
+    assert "log_callback_request notes" in prompt
     assert (
-        "[Name]-ന്റെ പേരിൽ നാളെ ഉച്ചയ്ക്ക് 2 മണിക്ക് Skin Consultation "
-        "ബുക്ക് ചെയ്യട്ടെ? വിളിച്ച നമ്പറിൽ തന്നെയാണോ?"
+        "നാളെ ഉച്ചയ്ക്ക് 2 മണിക്ക് Skin Consultation ബുക്ക് ചെയ്യട്ടെ? "
+        "വിളിച്ച നമ്പറിൽ തന്നെയാണോ?"
     ) in prompt
     assert (
-        "ശരി, [Name]-ന്റെ പേരിൽ നാളെ ഉച്ചയ്ക്ക് 2 മണിക്ക് "
-        "ബുക്ക് ചെയ്തിട്ടുണ്ട്. വിവരങ്ങൾ വാട്സ്ആപ്പിൽ അയച്ചിട്ടുണ്ട്."
+        "Phone just collected? Ask once: നാളെ ഉച്ചയ്ക്ക് 2 മണിക്ക് "
+        "Skin Consultation ബുക്ക് ചെയ്യട്ടെ?\n"
     ) in prompt
+    assert (
+        "ശരി, നാളെ ഉച്ചയ്ക്ക് 2 മണിക്ക് ബുക്ക് ചെയ്തിട്ടുണ്ട്. "
+        "വിവരങ്ങൾ വാട്സ്ആപ്പിൽ അയച്ചിട്ടുണ്ട്."
+    ) in prompt
+    assert (
+        "ശരി, അപ്പോയിന്റ്മെന്റ് പുതിയ സമയത്തേക്ക് മാറ്റിയിട്ടുണ്ട്. "
+        "വിവരങ്ങൾ വാട്സ്ആപ്പിൽ അയച്ചിട്ടുണ്ട്."
+    ) in prompt
+    assert "[Name]" not in prompt
     assert "quick buttons" not in prompt
 
 
