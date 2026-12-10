@@ -25,7 +25,6 @@ from app.booking.models import (
     SlotUnavailableError,
     StoreUnavailableError,
 )
-from app.booking.slots import pick_offer_slots
 from app.clock import Clock
 from app.config import ClinicConfig, Doctor
 
@@ -313,6 +312,28 @@ class ToolExecutor:
         }
 
     @staticmethod
+    def _best_two_slots(slots: list[Slot]) -> list[Slot]:
+        """Pick one morning and one evening slot, or two from one window."""
+        ordered = sorted(slots, key=lambda slot: slot.start)
+        morning = [
+            slot
+            for slot in ordered
+            if time(9, 0) <= slot.start <= time(12, 30)
+        ]
+        evening = [
+            slot
+            for slot in ordered
+            if time(14, 0) <= slot.start <= time(18, 30)
+        ]
+        if morning and evening:
+            return [morning[0], evening[0]]
+        if morning:
+            return morning[:2]
+        if evening:
+            return evening[:2]
+        return ordered[:2]
+
+    @staticmethod
     def _parse_date(raw: str) -> tuple[date | None, dict | None]:
         try:
             return date.fromisoformat(raw), None
@@ -393,9 +414,7 @@ class ToolExecutor:
                         end=end_dt.time(),
                     )
                 )
-            offered = pick_offer_slots(
-                slots, self._cfg.max_slots_offered
-            )
+            offered = self._best_two_slots(slots)
             reason = None
             if not slots:
                 reason = (
@@ -428,7 +447,7 @@ class ToolExecutor:
                 "message": "The booking system is temporarily unavailable.",
             }
 
-        offered = pick_offer_slots(result.slots, self._cfg.max_slots_offered)
+        offered = self._best_two_slots(result.slots)
         return {
             "ok": True,
             "date": result.date.isoformat(),

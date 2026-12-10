@@ -71,10 +71,10 @@ CALL_ENDING_RULES = (
 )
 
 CALLER_PHONE_CONTEXT = (
-    "The caller is phoning from {phone}. Never ask them to dictate their "
-    "10-digit number first; confirm this number naturally: ഇപ്പോൾ വിളിക്കുന്ന "
-    "ഈ നമ്പർ തന്നെയല്ലേ contact നമ്പർ ആയി കൊടുക്കേണ്ടത്? Only ask for a "
-    "different number if they say this one is wrong."
+    "The caller is phoning from {phone}; use this as the booking phone. Do not "
+    "ask for or read back a phone number during booking. Ask only for their "
+    "name. If they say WhatsApp is on a different number, use the number they "
+    "give."
 )
 
 APPOINTMENT_CHANGES_RULES = (

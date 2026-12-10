@@ -234,12 +234,13 @@ class RecordingStore:
     def __init__(self) -> None:
         self.unbooked_calls: list[dict[str, str]] = []
 
-    def fire_unbooked_call(
+    async def log_unbooked_call(
         self, phone: str, patient_name: str = ""
-    ) -> None:
+    ) -> dict:
         self.unbooked_calls.append(
             {"phone": phone, "patient_name": patient_name}
         )
+        return {"ok": True, "logged": True}
 
 
 class ScriptedBrain:
@@ -927,6 +928,7 @@ async def test_call_end_without_new_booking_logs_unbooked_call(
     transport.incoming_queue.put_nowait(ClientStop(type="stop"))
     await asyncio.wait_for(run_task, timeout=2.0)
 
+    assert session.has_new_booking is False
     assert store.unbooked_calls == [
         {"phone": "+919812345678", "patient_name": ""}
     ]
@@ -990,6 +992,7 @@ async def test_call_end_with_new_booking_skips_unbooked_logging(
     transport.incoming_queue.put_nowait(ClientStop(type="stop"))
     await asyncio.wait_for(run_task, timeout=2.0)
 
+    assert session.has_new_booking is True
     assert store.unbooked_calls == []
 
 

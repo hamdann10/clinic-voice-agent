@@ -150,7 +150,7 @@ class VoiceSession:
         self.max_session_s = max_session_s
         self._store = store
         self._user_turns = 0
-        self._booking_succeeded = False
+        self.has_new_booking = False
         self._unbooked_reported = False
 
         self.turn_id: int = 0
@@ -483,8 +483,11 @@ class VoiceSession:
                             turn_id, self._next_checking_clip()
                         )
                 elif isinstance(event, BrainToolFinished):
-                    if event.name == "book_appointment" and event.result.get("ok"):
-                        self._booking_succeeded = True
+                    if (
+                        event.name == "book_appointment"
+                        and event.result.get("ok") is True
+                    ):
+                        self.has_new_booking = True
                     metrics.t_tool_end = time.perf_counter()
                     metrics.tool_ms_total += max(0.0, event.duration_ms)
                     await self.transport.send_event(
@@ -708,7 +711,7 @@ class VoiceSession:
             return
 
         state = self._conversation_state
-        if self._booking_succeeded:
+        if self.has_new_booking:
             return
         if state is not None:
             if getattr(state, "new_booking_created", False):
@@ -721,14 +724,9 @@ class VoiceSession:
         )
         if not phone:
             return
-        patient_name = (
-            getattr(state, "patient_name", "") if state else ""
-        ) or ""
 
         try:
-            store.fire_unbooked_call(
-                phone=phone, patient_name=patient_name
-            )
+            await store.log_unbooked_call(phone=phone)
         except Exception as exc:  # noqa: BLE001 - cleanup never breaks
             logger.warning(
                 "unbooked_call_failed session_id=%s error=%s",
@@ -737,7 +735,7 @@ class VoiceSession:
             )
             return
         logger.info(
-            "unbooked_call_scheduled session_id=%s", self.session_id
+            "unbooked_call_logged session_id=%s", self.session_id
         )
 
     async def _reconnect_stt(self) -> bool:
