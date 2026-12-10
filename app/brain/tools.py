@@ -16,6 +16,7 @@ from typing import Any
 from pydantic import BaseModel, ValidationError
 
 from app.booking.base import BookingStore
+from app.booking.clinic_bot_store import to_hhmm
 from app.booking.models import (
     AvailabilityQuery,
     BookingRequest,
@@ -88,7 +89,9 @@ TOOL_SCHEMAS: list[dict] = [
             "name": "check_availability",
             "description": (
                 "Get free appointment slots for a date. "
-                "Call this before offering any time."
+                "Call this before offering any time. Pass the caller's "
+                "requested time in preferred_time so a free requested time "
+                "is returned exactly."
             ),
             "parameters": {
                 "type": "object",
@@ -103,6 +106,13 @@ TOOL_SCHEMAS: list[dict] = [
                         "description": (
                             "Doctor name as the caller said it, "
                             "or null for any doctor"
+                        ),
+                    },
+                    "preferred_time": {
+                        "type": ["string", "null"],
+                        "description": (
+                            "Time the caller named as HH:MM 24-hour, or null "
+                            "when they did not name one."
                         ),
                     },
                     "service": {
@@ -196,6 +206,7 @@ class _CheckAvailabilityArgs(BaseModel):
     date: str
     doctor_name: str | None = None
     service: str = ""
+    preferred_time: str | None = None
 
 
 class _BookArgs(BaseModel):
@@ -334,6 +345,53 @@ class ToolExecutor:
         return ordered[:2]
 
     @staticmethod
+    def _closest_slots(slots: list[Slot], target: time) -> list[Slot]:
+        """Return the two nearest free slots, one per time, to ``target``."""
+        target_minutes = target.hour * 60 + target.minute
+        ordered = sorted(
+            slots,
+            key=lambda slot: (
+                abs(
+                    slot.start.hour * 60
+                    + slot.start.minute
+                    - target_minutes
+                ),
+                slot.start,
+            ),
+        )
+        closest: list[Slot] = []
+        seen: set[time] = set()
+        for slot in ordered:
+            if slot.start in seen:
+                continue
+            seen.add(slot.start)
+            closest.append(slot)
+            if len(closest) == 2:
+                break
+        return closest
+
+    @classmethod
+    def _select_slots(
+        cls, slots: list[Slot], preferred: str
+    ) -> tuple[list[Slot], bool]:
+        """Return ``(slots_to_offer, requested_time_available)``.
+
+        A caller-named free time is returned on its own, so the model never
+        offers alternatives the caller did not ask for. Only an unavailable
+        requested time falls back to the two closest free slots.
+        """
+        if not preferred:
+            return cls._best_two_slots(slots), False
+        for slot in sorted(slots, key=lambda item: item.start):
+            if slot.start.strftime("%H:%M") == preferred:
+                return [slot], True
+        try:
+            target = time.fromisoformat(preferred)
+        except ValueError:
+            return cls._best_two_slots(slots), False
+        return cls._closest_slots(slots, target), False
+
+    @staticmethod
     def _parse_date(raw: str) -> tuple[date | None, dict | None]:
         try:
             return date.fromisoformat(raw), None
@@ -380,6 +438,8 @@ class ToolExecutor:
                 "valid_services": list(SERVICE_NAMES),
             }
 
+        preferred = to_hhmm(args.preferred_time) if args.preferred_time else ""
+
         # The clinic-bot client exposes the raw availability endpoint, which
         # accepts the exact service name. Other stores keep the legacy shape.
         checker = getattr(self._store, "check_availability", None)
@@ -414,7 +474,9 @@ class ToolExecutor:
                         end=end_dt.time(),
                     )
                 )
-            offered = self._best_two_slots(slots)
+            offered, requested_available = self._select_slots(
+                slots, preferred
+            )
             reason = None
             if not slots:
                 reason = (
@@ -422,7 +484,7 @@ class ToolExecutor:
                     if not data.get("clinic_open", True)
                     else "fully_booked"
                 )
-            return {
+            payload = {
                 "ok": True,
                 "date": day.isoformat(),
                 "weekday": day.strftime("%A"),
@@ -431,6 +493,10 @@ class ToolExecutor:
                 "total_free": len(slots),
                 "reason_if_empty": reason,
             }
+            if preferred:
+                payload["requested_time"] = preferred
+                payload["requested_time_available"] = requested_available
+            return payload
 
         try:
             result = await self._store.get_availability(
@@ -447,8 +513,10 @@ class ToolExecutor:
                 "message": "The booking system is temporarily unavailable.",
             }
 
-        offered = self._best_two_slots(result.slots)
-        return {
+        offered, requested_available = self._select_slots(
+            result.slots, preferred
+        )
+        payload = {
             "ok": True,
             "date": result.date.isoformat(),
             "weekday": result.date.strftime("%A"),
@@ -457,6 +525,10 @@ class ToolExecutor:
             "total_free": len(result.slots),
             "reason_if_empty": result.reason_if_empty,
         }
+        if preferred:
+            payload["requested_time"] = preferred
+            payload["requested_time_available"] = requested_available
+        return payload
 
     async def _book_appointment(self, arguments_json: str) -> dict:
         args, error = self._parse_args(_BookArgs, arguments_json)

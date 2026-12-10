@@ -44,6 +44,42 @@ async def test_check_availability_any_doctor(memory_store, cfg, fixed_clock):
     assert result["reason_if_empty"] is None
 
 
+async def test_check_availability_preferred_time_is_returned_alone(
+    memory_store, cfg, fixed_clock
+):
+    executor = make_executor(memory_store, cfg, fixed_clock)
+
+    result = await executor.execute(
+        "check_availability",
+        json.dumps(
+            {"date": "2026-11-25", "preferred_time": "10:30"}
+        ),
+    )
+
+    assert result["ok"] is True
+    assert result["requested_time"] == "10:30"
+    assert result["requested_time_available"] is True
+    assert [slot["time"] for slot in result["slots"]] == ["10:30"]
+
+
+async def test_check_availability_unavailable_time_returns_closest_two(
+    memory_store, cfg, fixed_clock
+):
+    executor = make_executor(memory_store, cfg, fixed_clock)
+
+    result = await executor.execute(
+        "check_availability",
+        json.dumps(
+            {"date": "2026-11-25", "preferred_time": "13:00"}
+        ),
+    )
+
+    assert result["ok"] is True
+    assert result["requested_time"] == "13:00"
+    assert result["requested_time_available"] is False
+    assert [slot["time"] for slot in result["slots"]] == ["12:45", "12:30"]
+
+
 async def test_check_availability_lakshmi_only(memory_store, cfg, fixed_clock):
     executor = make_executor(memory_store, cfg, fixed_clock)
     lakshmi = cfg.resolve_doctor("lakshmi")
