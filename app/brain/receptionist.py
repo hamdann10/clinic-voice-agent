@@ -72,9 +72,9 @@ CALL_ENDING_RULES = (
 
 CALLER_PHONE_CONTEXT = (
     "The caller is phoning from {phone}; use this as the booking phone. Do not "
-    "ask for or read back a phone number during booking. Ask only for their "
-    "name. If they say WhatsApp is on a different number, use the number they "
-    "give."
+    "ask them to say or read back the number. In the final confirmation ask "
+    "'വിളിച്ച നമ്പറിൽ തന്നെയാണോ?' once, and use this number if they confirm. "
+    "If they give a different number, use that number."
 )
 
 APPOINTMENT_CHANGES_RULES = (

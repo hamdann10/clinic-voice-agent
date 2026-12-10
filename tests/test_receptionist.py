@@ -14,6 +14,7 @@ from app.brain.receptionist import (
     BrainToolStarted,
     BrainTurnComplete,
     CALLBACK_INSTRUCTION,
+    CALLER_PHONE_CONTEXT,
     ConversationState,
     ReceptionistBrain,
 )
@@ -64,25 +65,29 @@ async def collect(brain, state, user_text):
     return [event async for event in brain.respond(state, user_text)]
 
 
-def test_system_prompt_prevents_slot_rechecks_and_phone_questions(
-    cfg, fixed_clock
-):
+def test_system_prompt_has_short_human_booking_rules(cfg, fixed_clock):
     prompt = build_system_prompt(cfg, fixed_clock.now())
 
-    assert "NEVER call check_availability again" in prompt
-    assert "use it silently" in prompt
-    assert "വിളിച്ച നമ്പറിൽ തന്നെയാണോ ബുക്ക് ചെയ്യേണ്ടത്?" in prompt
-    assert "ഈ നമ്പറിൽ നിന്നാണ് വിളിക്കുന്നത്" not in prompt
-    assert "quick buttons ഉണ്ട്" not in prompt
+    assert "12-18 words max" in prompt
+    assert "Never check again and never repeat it is free" in prompt
+    assert "ഫോൺ നമ്പർ ഒന്ന് പറയാമോ?" in prompt
     assert (
-        "അപ്പോൾ [Name]-ന്റെ പേരിൽ നാളെ ഉച്ചയ്ക്ക് 2 മണിക്ക് "
-        "Skin Consultation ബുക്ക് ചെയ്യട്ടെ?"
+        "[Name]-ന്റെ പേരിൽ നാളെ ഉച്ചയ്ക്ക് 2 മണിക്ക് Skin Consultation "
+        "ബുക്ക് ചെയ്യട്ടെ? വിളിച്ച നമ്പറിൽ തന്നെയാണോ?"
     ) in prompt
     assert (
-        "[Name]-ന്റെ പേരിൽ നാളെ ഉച്ചയ്ക്ക് 2 മണിക്ക് "
-        "Skin Consultation ബുക്ക് ചെയ്തിട്ടുണ്ട്. വിവരങ്ങൾ "
-        "വാട്സ്ആപ്പിൽ അയച്ചിട്ടുണ്ട്."
+        "ശരി, [Name]-ന്റെ പേരിൽ നാളെ ഉച്ചയ്ക്ക് 2 മണിക്ക് "
+        "ബുക്ക് ചെയ്തിട്ടുണ്ട്. വിവരങ്ങൾ വാട്സ്ആപ്പിൽ അയച്ചിട്ടുണ്ട്."
     ) in prompt
+    assert "quick buttons" not in prompt
+
+
+def test_caller_phone_context_keeps_number_confirmation():
+    text = CALLER_PHONE_CONTEXT.format(phone="9876543210")
+
+    assert "വിളിച്ച നമ്പറിൽ തന്നെയാണോ?" in text
+    assert "Do not ask them to say or read back the number" in text
+    assert "different number" in text
 
 
 async def test_text_only_reply(cfg, fixed_clock, memory_store):
