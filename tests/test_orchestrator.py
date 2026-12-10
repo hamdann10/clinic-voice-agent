@@ -228,6 +228,20 @@ class FakeFillerBank:
         return self._clips[filler_id]
 
 
+class RecordingStore:
+    """Minimal store used to observe call-end unbooked logging."""
+
+    def __init__(self) -> None:
+        self.unbooked_calls: list[dict[str, str]] = []
+
+    def fire_unbooked_call(
+        self, phone: str, patient_name: str = ""
+    ) -> None:
+        self.unbooked_calls.append(
+            {"phone": phone, "patient_name": patient_name}
+        )
+
+
 class ScriptedBrain:
     def __init__(self, script: list) -> None:
         self.script = [list(turn) for turn in script]
@@ -281,6 +295,7 @@ def build_session_with(
     brain: ScriptedBrain,
     metrics,
     cfg: ClinicConfig,
+    store=None,
 ) -> VoiceSession:
     return VoiceSession(
         transport=transport,
@@ -300,6 +315,7 @@ def build_session_with(
         metrics=metrics,
         session_id="sess_test",
         max_session_s=900,
+        store=store,
     )
 
 
@@ -861,6 +877,120 @@ async def test_caller_phone_reaches_conversation_state(tmp_path, cfg):
 
     transport.incoming_queue.put_nowait(ClientStop(type="stop"))
     await asyncio.wait_for(run_task, timeout=1.0)
+
+
+async def test_call_end_without_new_booking_logs_unbooked_call(
+    tmp_path, cfg
+):
+    transport = FakeTransport()
+    transport.caller_phone = "+919812345678"
+    stt = FakeSTT(
+        [STTFinal(utterance_idx=0, text="നാളെ appointment ഉണ്ടോ?")]
+    )
+    tts = FakeTTS(["നാളെ രാവിലെ slots ഉണ്ട്."])
+    brain = ScriptedBrain(
+        [
+            [
+                BrainTextDelta(text="നാളെ രാവിലെ slots ഉണ്ട്."),
+                BrainTurnComplete(
+                    spoken_text="നാളെ രാവിലെ slots ഉണ്ട്.",
+                    llm_first_token_ms=0.05,
+                    fallback_used=False,
+                ),
+            ]
+        ]
+    )
+    metrics = MetricsSink(tmp_path / "metrics.jsonl")
+    store = RecordingStore()
+    session = build_session_with(
+        transport,
+        lambda fmt: stt,
+        lambda fmt: tts,
+        brain,
+        metrics,
+        cfg,
+        store=store,
+    )
+
+    run_task = asyncio.create_task(session.run())
+    answered = await wait_until(
+        lambda: any(
+            isinstance(e, ServerTranscript)
+            and e.final
+            and e.role == "assistant"
+            and e.turn_id == 1
+            for e in transport.sent_events
+        )
+    )
+    assert answered
+
+    transport.incoming_queue.put_nowait(ClientStop(type="stop"))
+    await asyncio.wait_for(run_task, timeout=2.0)
+
+    assert store.unbooked_calls == [
+        {"phone": "+919812345678", "patient_name": ""}
+    ]
+
+
+async def test_call_end_with_new_booking_skips_unbooked_logging(
+    tmp_path, cfg
+):
+    transport = FakeTransport()
+    transport.caller_phone = "+919812345678"
+    stt = FakeSTT(
+        [STTFinal(utterance_idx=0, text="അതെ, book ചെയ്യൂ")]
+    )
+    tts = FakeTTS(["അപ്പോയിന്റ്മെന്റ് ബുക്ക് ചെയ്തു."])
+    brain = ScriptedBrain(
+        [
+            [
+                BrainToolStarted(name="book_appointment", arguments={}),
+                BrainToolFinished(
+                    name="book_appointment",
+                    result={
+                        "ok": True,
+                        "booked": True,
+                        "booking_id": "DERO-1",
+                    },
+                    duration_ms=1.0,
+                ),
+                BrainTextDelta(text="അപ്പോയിന്റ്മെന്റ് ബുക്ക് ചെയ്തു."),
+                BrainTurnComplete(
+                    spoken_text="അപ്പോയിന്റ്മെന്റ് ബുക്ക് ചെയ്തു.",
+                    llm_first_token_ms=0.05,
+                    fallback_used=False,
+                ),
+            ]
+        ]
+    )
+    metrics = MetricsSink(tmp_path / "metrics.jsonl")
+    store = RecordingStore()
+    session = build_session_with(
+        transport,
+        lambda fmt: stt,
+        lambda fmt: tts,
+        brain,
+        metrics,
+        cfg,
+        store=store,
+    )
+
+    run_task = asyncio.create_task(session.run())
+    answered = await wait_until(
+        lambda: any(
+            isinstance(e, ServerTranscript)
+            and e.final
+            and e.role == "assistant"
+            and e.turn_id == 1
+            for e in transport.sent_events
+        )
+    )
+    assert answered
+
+    transport.incoming_queue.put_nowait(ClientStop(type="stop"))
+    await asyncio.wait_for(run_task, timeout=2.0)
+
+    assert store.unbooked_calls == []
 
 
 def _end_call_turn(text: str = "ശരി, നന്ദി!") -> list:

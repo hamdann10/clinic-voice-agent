@@ -4,6 +4,7 @@
     "name_ml": "ഡെറോ സ്കിൻ ക്ലിനിക്",
     "receptionist_name_ml": "മീര",
     "timezone": "Asia/Kolkata",
+    "location": "Edappally, Kochi",
     "address_ml": "എടപ്പള്ളി, കൊച്ചി"
   },
   "slot_minutes": 15,
@@ -11,6 +12,14 @@
   "min_lead_minutes": 30,
   "max_slots_offered": 3,
   "default_service": "Skin Consultation",
+  "services": [
+    { "name": "Skin Consultation", "duration_minutes": 30, "active": true },
+    { "name": "Acne & Scar Care", "duration_minutes": 30, "active": true },
+    { "name": "Laser Treatment", "duration_minutes": 30, "active": true },
+    { "name": "Hair & Scalp Consultation", "duration_minutes": 30, "active": true },
+    { "name": "HydraFacial & Glow", "duration_minutes": 45, "active": true },
+    { "name": "Pigmentation Care", "duration_minutes": 30, "active": true }
+  ],
   "working_hours": {
     "mon": [["09:00", "13:00"], ["14:00", "19:00"]],
     "tue": [["09:00", "13:00"], ["14:00", "19:00"]],
@@ -48,7 +57,7 @@
     {
       "category": "General",
       "topic": "Clinic Overview",
-      "details": "Dero Skin Clinic is a dermatologist-led skin, laser, and hair clinic in Edappally, Kochi. Open Mon–Sat, 9:30 AM to 7:00 PM.",
+      "details": "Dero Skin Clinic is a dermatologist-led skin, laser, and hair clinic in Edappally, Kochi. Open Mon-Sat, 9:00 AM to 7:00 PM (closed 1:00 PM to 2:00 PM for lunch; closed Sundays).",
       "price_range": "",
       "downtime": "None",
       "active": true
@@ -72,7 +81,7 @@
     {
       "category": "General",
       "topic": "Fee & Pricing Queries",
-      "details": "Treatment pricing depends on skin area and sessions needed after assessment. Never guess or quote a consultation fee—invite the patient to book a visit or request a callback.",
+      "details": "Never guess or quote consultation or treatment fees. Explain that pricing depends on skin area and sessions needed after an in-clinic dermatologist assessment, and offer to book a consultation or log a staff callback.",
       "price_range": "",
       "downtime": "None",
       "active": true

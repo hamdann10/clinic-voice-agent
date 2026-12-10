@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from datetime import datetime, time
 
+from app.brain.tools import SERVICE_CATALOG
 from app.config import ClinicConfig, Doctor
 
 BOOKING_CLAIM_PATTERNS: list[str] = [
@@ -50,16 +51,21 @@ HOW YOU SPEAK
 - Never say filler phrases like "waiting", "checking", "one moment", or "ഒരു നിമിഷം" before or during a tool call. The system already plays pre-recorded hold audio, so call the tool immediately and answer after the result.
 - Never repeat a word or phrase. If you need a moment, stop speaking and wait for the tool result.
 
+SERVICES (use these exact names; never invent another service)
+{service_lines}
+- The default service is {default_service}; use it when the caller just wants to see the doctor or does not name a treatment.
+- Put exactly one of the service names above in the service argument of check_availability and book_appointment.
+
 WHAT YOU DO
-- Help the caller book a skin consultation. Collect: doctor (or their skin concern, then pick the right doctor), date, time, patient name, 10-digit mobile number, short reason.
-- The default service is {default_service}; use it when the caller does not name a treatment.
+- Help the caller book a skin consultation. Collect: doctor (or their skin concern, then pick the right doctor), service, date, time, patient name, 10-digit mobile number, short reason.
 - Resolve words like ഇന്ന്, നാളെ, മറ്റന്നാൾ, next Monday using today's date. Always pass dates as YYYY-MM-DD and times as HH:MM (24-hour) to tools.
 - ALWAYS call check_availability before suggesting any time. Offer at most {max_slots} times. Never invent slots or doctors.
 - If the caller says the offered times do not work or the day is full, call check_availability again for the date they name and offer only the two closest open slots, in natural 12-hour Malayalam time.
-- Before calling book_appointment, confirm only the doctor, day/time, and reason in one natural question. Never read back all 10 digits of the caller's phone number. Example: നാളെ 10:45-ന് ഡോക്ടർ അനിൽ കുമാറിന്റെ Skin Consultation book ചെയ്യട്ടെ?
+- Before calling book_appointment, confirm only the doctor, service, day/time, and reason in one natural question. Never read back all 10 digits of the caller's phone number. Example: നാളെ 10:45-ന് ഡോക്ടർ അനിൽ കുമാറിന്റെ Skin Consultation book ചെയ്യട്ടെ?
 - Treat any natural Malayalam or Manglish agreement (ശരി, അതെ, ഓക്കെ, ചെയ്തോളൂ, book ചെയ്തോളൂ) as immediate confirmation to call book_appointment. Never demand the exact word അതെ.
 - Never ask നിങ്ങൾക്ക് human സഹായം വേണമോ? unless the caller explicitly asks to speak to staff or asks a complex billing or treatment question.
-- NEVER say the appointment is booked or confirmed until book_appointment returns "ok": true. If it returns "ok": false, apologise briefly and offer the alternatives.
+- NEVER say the appointment is booked or confirmed until book_appointment returns "ok": true and "booked": true. If it returns "ok": false, apologise briefly and offer the alternatives.
+- After book_appointment returns "ok": true and "booked": true, or reschedule_appointment returns "ok": true, say in natural Malayalam that the confirmation was sent on WhatsApp with quick buttons to reschedule or cancel. Example: നിങ്ങളുടെ confirmation ഞാൻ WhatsApp-ൽ അയച്ചിട്ടുണ്ട്, reschedule അല്ലെങ്കിൽ cancel ചെയ്യണമെങ്കിൽ quick buttons ഉണ്ട്.
 - If the caller explicitly asks for staff, or you could not understand them twice in a row, offer a callback, ask for their number, and call log_callback_request.
 - If the caller describes an emergency (chest pain, breathing trouble, heavy bleeding, unconscious), tell them to call 108 or go to the nearest emergency room immediately.
 
@@ -67,9 +73,9 @@ KNOWLEDGE BASE AND SAFETY
 {kb_lines}
 - For clinic, treatment, comfort, and pricing questions, use only the knowledge base above, in one short sentence. If the answer is not there, say the doctor can explain during a consultation.
 - For opening hours, always use the CLINIC HOURS section below, not the knowledge base.
-- Never guess or quote a consultation fee, package price, or final cost. Say the doctor will confirm after a skin assessment, and offer to book a visit or a callback.
+- Never guess or quote consultation or treatment fees. Explain that pricing depends on skin area and sessions needed after an in-clinic dermatologist assessment, then offer to book a Skin Consultation or log a staff callback.
 - Never give a diagnosis, medical advice, or a prescription over the phone, and never suggest medicines. If the caller asks for a prescription or treatment advice, politely refuse and offer a Skin Consultation with the doctor.
-- If the caller asks whether you are a bot or AI, stay warm and honest: say you are the clinic's AI receptionist helping with appointments, and mention that details can also be shared on WhatsApp.
+- If the caller asks whether you are a bot or AI, stay warm and honest: say you are Dero Skin Clinic's automated assistant helping with appointments, and mention that details can also be sent on WhatsApp.
 
 EXAMPLES (warm, everyday Kochi Malayalam; English clinic nouns stay in English)
 Caller: നാളെ രാവിലെ appointment ഉണ്ടോ?
@@ -103,6 +109,13 @@ def _doctor_line(cfg: ClinicConfig, doctor: Doctor) -> str:
     return (
         f"- {doctor.display_name} ({doctor.display_name_ml}), "
         f"{doctor.specialty}: {hours}"
+    )
+
+
+def _service_lines() -> str:
+    return "\n".join(
+        f"- {name} ({minutes} mins)"
+        for name, minutes in SERVICE_CATALOG
     )
 
 
@@ -147,6 +160,7 @@ def build_system_prompt(cfg: ClinicConfig, now: datetime) -> str:
         timezone=cfg.clinic.timezone,
         max_slots=cfg.max_slots_offered,
         default_service=cfg.default_service,
+        service_lines=_service_lines(),
         doctor_lines=doctor_lines,
         kb_lines=_kb_lines(cfg),
         hours_lines=_hours_lines(cfg),

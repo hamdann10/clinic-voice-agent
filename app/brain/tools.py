@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import date, time
+from datetime import date, datetime, time, timedelta
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
@@ -30,6 +30,56 @@ from app.clock import Clock
 from app.config import ClinicConfig, Doctor
 
 logger = logging.getLogger(__name__)
+
+# Active service catalog for Dero Skin Clinic. The names must match
+# clinic_config.json exactly; the durations are contextual only.
+SERVICE_CATALOG: tuple[tuple[str, int], ...] = (
+    ("Skin Consultation", 30),
+    ("Acne & Scar Care", 30),
+    ("Laser Treatment", 30),
+    ("Hair & Scalp Consultation", 30),
+    ("HydraFacial & Glow", 45),
+    ("Pigmentation Care", 30),
+)
+SERVICE_NAMES: tuple[str, ...] = tuple(name for name, _ in SERVICE_CATALOG)
+DEFAULT_SERVICE = "Skin Consultation"
+
+# Common caller words the model may still pass despite the enum constraint.
+_SERVICE_ALIASES: tuple[tuple[str, str], ...] = (
+    ("skin", "Skin Consultation"),
+    ("consult", "Skin Consultation"),
+    ("doctor", "Skin Consultation"),
+    ("acne", "Acne & Scar Care"),
+    ("scar", "Acne & Scar Care"),
+    ("laser", "Laser Treatment"),
+    ("hair", "Hair & Scalp Consultation"),
+    ("scalp", "Hair & Scalp Consultation"),
+    ("hydra", "HydraFacial & Glow"),
+    ("glow", "HydraFacial & Glow"),
+    ("facial", "HydraFacial & Glow"),
+    ("pigment", "Pigmentation Care"),
+    ("melasma", "Pigmentation Care"),
+    ("dark spot", "Pigmentation Care"),
+)
+
+
+def resolve_service(raw: object) -> str:
+    """Return an exact catalog name, or ``""`` for an unknown service.
+
+    An empty value means the caller just asked to see the doctor, so it falls
+    back to the configured default service.
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return DEFAULT_SERVICE
+    folded = text.casefold()
+    for name in SERVICE_NAMES:
+        if name.casefold() == folded:
+            return name
+    for alias, name in _SERVICE_ALIASES:
+        if alias in folded:
+            return name
+    return ""
 
 
 TOOL_SCHEMAS: list[dict] = [
@@ -54,6 +104,15 @@ TOOL_SCHEMAS: list[dict] = [
                         "description": (
                             "Doctor name as the caller said it, "
                             "or null for any doctor"
+                        ),
+                    },
+                    "service": {
+                        "type": "string",
+                        "enum": list(SERVICE_NAMES),
+                        "default": DEFAULT_SERVICE,
+                        "description": (
+                            "Exact active service name. Use Skin Consultation "
+                            "when the caller just asks to see the doctor."
                         ),
                     },
                 },
@@ -87,6 +146,15 @@ TOOL_SCHEMAS: list[dict] = [
                         ),
                     },
                     "doctor_name": {"type": "string"},
+                    "service": {
+                        "type": "string",
+                        "enum": list(SERVICE_NAMES),
+                        "default": DEFAULT_SERVICE,
+                        "description": (
+                            "Exact active service name. Use Skin Consultation "
+                            "when the caller just asks to see the doctor."
+                        ),
+                    },
                     "reason": {"type": "string"},
                 },
                 "required": [
@@ -128,6 +196,7 @@ TOOL_SCHEMAS: list[dict] = [
 class _CheckAvailabilityArgs(BaseModel):
     date: str
     doctor_name: str | None = None
+    service: str = ""
 
 
 class _BookArgs(BaseModel):
@@ -136,6 +205,7 @@ class _BookArgs(BaseModel):
     date: str
     time_slot: str
     doctor_name: str
+    service: str = ""
     reason: str = ""
 
 
@@ -280,6 +350,69 @@ class ToolExecutor:
         if error is not None:
             return error
 
+        service = resolve_service(args.service)
+        if not service:
+            return {
+                "ok": False,
+                "error": "invalid_service",
+                "message": "Choose one of the active clinic services.",
+                "valid_services": list(SERVICE_NAMES),
+            }
+
+        # The clinic-bot client exposes the raw availability endpoint, which
+        # accepts the exact service name. Other stores keep the legacy shape.
+        checker = getattr(self._store, "check_availability", None)
+        if callable(checker):
+            data = await checker(day.isoformat(), service=service)
+            if not data.get("ok"):
+                return data
+            target = doctor or (
+                self._cfg.doctors[0] if self._cfg.doctors else None
+            )
+            slots: list[Slot] = []
+            for item in data.get("slots") or []:
+                raw_time = (
+                    item.get("time") if isinstance(item, dict) else item
+                )
+                slot_start, _ = self._parse_time(
+                    str(raw_time or "").strip()
+                )
+                if slot_start is None:
+                    continue
+                end_dt = datetime.combine(day, slot_start) + timedelta(
+                    minutes=self._cfg.slot_minutes
+                )
+                slots.append(
+                    Slot(
+                        doctor_id=target.id if target else "clinic",
+                        doctor_name=(
+                            target.display_name if target else "Clinic"
+                        ),
+                        date=day,
+                        start=slot_start,
+                        end=end_dt.time(),
+                    )
+                )
+            offered = pick_offer_slots(
+                slots, self._cfg.max_slots_offered
+            )
+            reason = None
+            if not slots:
+                reason = (
+                    "closed"
+                    if not data.get("clinic_open", True)
+                    else "fully_booked"
+                )
+            return {
+                "ok": True,
+                "date": day.isoformat(),
+                "weekday": day.strftime("%A"),
+                "service": service,
+                "slots": [self._slot_payload(slot) for slot in offered],
+                "total_free": len(slots),
+                "reason_if_empty": reason,
+            }
+
         try:
             result = await self._store.get_availability(
                 AvailabilityQuery(
@@ -300,6 +433,7 @@ class ToolExecutor:
             "ok": True,
             "date": result.date.isoformat(),
             "weekday": result.date.strftime("%A"),
+            "service": service,
             "slots": [self._slot_payload(slot) for slot in offered],
             "total_free": len(result.slots),
             "reason_if_empty": result.reason_if_empty,
@@ -330,6 +464,85 @@ class ToolExecutor:
                 "error": "unknown_doctor",
                 "message": "I could not find that doctor.",
                 "valid_doctors": [d.display_name for d in self._cfg.doctors],
+            }
+
+        service = resolve_service(args.service)
+        if not service:
+            return {
+                "ok": False,
+                "error": "invalid_service",
+                "message": "Choose one of the active clinic services.",
+                "valid_services": list(SERVICE_NAMES),
+            }
+
+        # clinic-bot accepts the exact service name directly; the legacy store
+        # interface only carries a free-text reason, so prefer the concrete
+        # method when the store provides it.
+        booker = getattr(self._store, "book_appointment", None)
+        if callable(booker):
+            try:
+                data = await booker(
+                    phone=args.phone_number,
+                    patient_name=args.patient_name,
+                    service=service,
+                    date=day.isoformat(),
+                    start_time=start.strftime("%H:%M"),
+                    notes=args.reason,
+                )
+            except Exception as exc:  # noqa: BLE001 - tool boundary
+                logger.warning(
+                    "book_appointment_failed error=%s",
+                    type(exc).__name__,
+                )
+                return {
+                    "ok": False,
+                    "error": "store_unavailable",
+                    "message": "The booking system is temporarily unavailable.",
+                }
+            if not data.get("ok"):
+                code = str(data.get("error") or "store_unavailable")
+                if code == "slot_unavailable":
+                    alternatives = []
+                    for raw in data.get("suggested_slots") or []:
+                        display = (
+                            raw.get("display_time")
+                            if isinstance(raw, dict)
+                            else raw
+                        )
+                        if display:
+                            alternatives.append(
+                                {
+                                    "doctor": doctor.display_name,
+                                    "doctor_ml": doctor.display_name_ml,
+                                    "time": str(display),
+                                }
+                            )
+                    return {
+                        "ok": False,
+                        "error": "slot_taken",
+                        "message": "That slot is no longer available.",
+                        "alternatives": alternatives,
+                    }
+                return {
+                    "ok": False,
+                    "error": code,
+                    "message": str(
+                        data.get("message") or "Booking failed."
+                    ),
+                }
+            booking_id = str(data.get("booking_id") or "")
+            self.successful_booking_ids.add(booking_id)
+            return {
+                "ok": True,
+                "booked": True,
+                "booking_id": booking_id,
+                "doctor_ml": doctor.display_name_ml,
+                "service": str(data.get("service") or service),
+                "date": str(data.get("date") or day.isoformat()),
+                "time": str(
+                    data.get("start_time") or start.strftime("%H:%M")
+                ),
+                "already_existed": bool(data.get("already_existed", False)),
             }
 
         try:
@@ -374,8 +587,10 @@ class ToolExecutor:
         self.successful_booking_ids.add(result.booking_id)
         return {
             "ok": True,
+            "booked": True,
             "booking_id": result.booking_id,
             "doctor_ml": doctor.display_name_ml,
+            "service": service,
             "date": result.date.isoformat(),
             "time": result.start.strftime("%H:%M"),
             "already_existed": result.already_existed,

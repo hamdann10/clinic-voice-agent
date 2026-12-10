@@ -342,11 +342,16 @@ def _prepare_booking_arguments(
     if slot:
         args["time_slot"] = slot
 
+    service = str(args.get("service") or "").strip()
     reason = str(args.get("reason") or "").strip()
     if not reason:
-        reason = str(args.get("service") or "").strip() or DEFAULT_SERVICE
+        reason = service or DEFAULT_SERVICE
     args["reason"] = reason
-    args.pop("service", None)
+    # Keep the exact service name so the tool can forward it to clinic-bot.
+    if service:
+        args["service"] = service
+    else:
+        args.pop("service", None)
 
     return json.dumps(args, ensure_ascii=False)
 

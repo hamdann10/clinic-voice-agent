@@ -552,6 +552,7 @@ class ClinicBotStore(BookingStore):
         )
         result = {
             "ok": True,
+            "booked": True,
             "booking_id": str(
                 data.get("booking_id") or data.get("id") or ""
             ),
@@ -703,6 +704,21 @@ class ClinicBotStore(BookingStore):
         return result
 
     # ---- 7. callback ----------------------------------------------------
+    async def request_callback(
+        self,
+        phone: str,
+        patient_name: str = "",
+        reason: str = "",
+        preferred_time: str = "",
+    ) -> dict:
+        """Ask clinic staff to call the caller back through clinic-bot."""
+        return await self.log_callback(
+            phone=phone,
+            patient_name=patient_name,
+            reason=reason,
+            preferred_time=preferred_time,
+        )
+
     async def log_callback(
         self,
         phone: str | CallbackRequest,
