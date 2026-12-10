@@ -17,6 +17,7 @@ from app.brain.receptionist import (
     ConversationState,
     ReceptionistBrain,
 )
+from app.brain.prompts import build_system_prompt
 from app.brain.tools import ToolExecutor
 
 
@@ -61,6 +62,27 @@ async def seed_booking(
 
 async def collect(brain, state, user_text):
     return [event async for event in brain.respond(state, user_text)]
+
+
+def test_system_prompt_prevents_slot_rechecks_and_phone_questions(
+    cfg, fixed_clock
+):
+    prompt = build_system_prompt(cfg, fixed_clock.now())
+
+    assert "NEVER call check_availability again" in prompt
+    assert "use it silently" in prompt
+    assert "വിളിച്ച നമ്പറിൽ തന്നെയാണോ ബുക്ക് ചെയ്യേണ്ടത്?" in prompt
+    assert "ഈ നമ്പറിൽ നിന്നാണ് വിളിക്കുന്നത്" not in prompt
+    assert "quick buttons ഉണ്ട്" not in prompt
+    assert (
+        "അപ്പോൾ [Name]-ന്റെ പേരിൽ നാളെ ഉച്ചയ്ക്ക് 2 മണിക്ക് "
+        "Skin Consultation ബുക്ക് ചെയ്യട്ടെ?"
+    ) in prompt
+    assert (
+        "[Name]-ന്റെ പേരിൽ നാളെ ഉച്ചയ്ക്ക് 2 മണിക്ക് "
+        "Skin Consultation ബുക്ക് ചെയ്തിട്ടുണ്ട്. വിവരങ്ങൾ "
+        "വാട്സ്ആപ്പിൽ അയച്ചിട്ടുണ്ട്."
+    ) in prompt
 
 
 async def test_text_only_reply(cfg, fixed_clock, memory_store):
