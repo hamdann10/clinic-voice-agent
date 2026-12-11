@@ -401,14 +401,23 @@ class ClinicBotStore(BookingStore):
                 if slot is not None:
                     slots.append(slot)
 
+        resolved_date = str(data.get("date") or date)
         return {
             "ok": True,
-            "date": str(data.get("date") or date),
+            "date": resolved_date,
+            "weekday": self._weekday_name(resolved_date),
             "clinic_open": clinic_open,
             "slots": slots,
             "suggested_slots": [slot["display_time"] for slot in slots],
             "message": str(data.get("message") or ""),
         }
+
+    @staticmethod
+    def _weekday_name(iso_date: str) -> str:
+        try:
+            return date_type.fromisoformat(iso_date).strftime("%A")
+        except (TypeError, ValueError):
+            return ""
 
     @staticmethod
     def _slot_payload(item: object) -> dict | None:

@@ -7,10 +7,13 @@ claims a booking succeeded before a tool actually confirmed it.
 
 from __future__ import annotations
 
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
+from zoneinfo import ZoneInfo
 
 from app.brain.tools import SERVICE_CATALOG
 from app.config import ClinicConfig, Doctor
+
+IST = ZoneInfo("Asia/Kolkata")
 
 BOOKING_CLAIM_PATTERNS: list[str] = [
     r"ബുക്ക്\s*ചെയ്തി",
@@ -35,8 +38,27 @@ _WEEKDAY_LABELS = {
     "sun": "Sun",
 }
 
+_MALAYALAM_WEEKDAYS = {
+    0: "തിങ്കൾ",
+    1: "ചൊവ്വ",
+    2: "ബുധൻ",
+    3: "വ്യാഴം",
+    4: "വെള്ളി",
+    5: "ശനി",
+    6: "ഞായർ",
+}
+
+_OPEN_STATUS = "OPEN 09:00-19:00, lunch 13:00-14:00"
+_CLOSED_STATUS = "CLOSED"
+
 SYSTEM_PROMPT_TEMPLATE = """You are {receptionist_name_ml}, the phone receptionist of {clinic_name} ({clinic_name_ml}) in Kerala.
 Today is {weekday}, {today_iso}. Current time is {now_hhmm} ({timezone}).
+
+DATE REFERENCE TABLE (Asia/Kolkata clinic time)
+{calendar_table}
+- ഇന്ന് is Day 0, നാളെ is Day 1, and മറ്റന്നാൾ is Day 2. Days 3-6 use their weekday name.
+- Always look up the date and weekday name strictly from this table. Never guess a weekday name.
+- If the caller's day, including മറ്റന്നാൾ, shows CLOSED (Sunday or a holiday), politely say the clinic is closed that day and offer Saturday or Monday slots instead.
 
 HOW YOU SPEAK
 - Speak warm, everyday Kerala spoken Malayalam like a friendly clinic receptionist in Kochi, not formal textbook Malayalam.
@@ -87,7 +109,7 @@ STEP 3, ONE SHORT CONFIRMATION:
 - Slot taken or booking failed? Apologise briefly and offer the returned alternatives.
 
 WHAT YOU DO
-- Resolve words like ഇന്ന്, നാളെ, മറ്റന്നാൾ, next Monday using today's date. Pass dates as YYYY-MM-DD and times as HH:MM.
+- Resolve words like ഇന്ന്, നാളെ, മറ്റന്നാൾ, next Monday only from the DATE REFERENCE TABLE above. Pass dates as YYYY-MM-DD and times as HH:MM.
 - Call check_availability once for a new date or unchecked time. Never re-check an accepted slot. Never invent slots or doctors.
 - Caller rejects the offered times and names another? Check that one time once. Offer alternatives only if it is unavailable.
 - Never ask നിങ്ങൾക്ക് human സഹായം വേണമോ? unless the caller asks for staff or a complex billing/treatment question.
@@ -178,7 +200,44 @@ def _hours_lines(cfg: ClinicConfig) -> str:
     return "\n".join(lines)
 
 
+def _relative_label(offset: int, weekday_name: str) -> str:
+    if offset == 0:
+        return "ഇന്ന് (Today)"
+    if offset == 1:
+        return "നാളെ (Tomorrow)"
+    if offset == 2:
+        return "മറ്റന്നാൾ (Day after tomorrow)"
+    return weekday_name
+
+
+def _to_ist(now: datetime) -> datetime:
+    """Clinic-local time; naive values are treated as already in IST."""
+    if now.tzinfo is None:
+        return now.replace(tzinfo=IST)
+    return now.astimezone(IST)
+
+
+def _calendar_table(cfg: ClinicConfig, now: datetime) -> str:
+    local_now = _to_ist(now)
+    lines: list[str] = []
+    for offset in range(7):
+        day = local_now.date() + timedelta(days=offset)
+        key = _WEEKDAY_ORDER[day.weekday()]
+        weekday_name = day.strftime("%A")
+        closed = day in cfg.holidays or not cfg.working_hours.get(
+            key, []  # type: ignore[arg-type]
+        )
+        status = _CLOSED_STATUS if closed else _OPEN_STATUS
+        lines.append(
+            f"- Day {offset}: {_relative_label(offset, weekday_name)} | "
+            f"{day.isoformat()} | {weekday_name} | "
+            f"{_MALAYALAM_WEEKDAYS[day.weekday()]} | {status}"
+        )
+    return "\n".join(lines)
+
+
 def build_system_prompt(cfg: ClinicConfig, now: datetime) -> str:
+    local_now = _to_ist(now)
     doctor_lines = "\n".join(
         _doctor_line(cfg, doctor) for doctor in cfg.doctors
     )
@@ -187,10 +246,11 @@ def build_system_prompt(cfg: ClinicConfig, now: datetime) -> str:
         receptionist_name_ml=cfg.clinic.receptionist_name_ml,
         clinic_name=cfg.clinic.name,
         clinic_name_ml=cfg.clinic.name_ml,
-        weekday=now.strftime("%A"),
-        today_iso=now.date().isoformat(),
-        now_hhmm=now.strftime("%H:%M"),
+        weekday=local_now.strftime("%A"),
+        today_iso=local_now.date().isoformat(),
+        now_hhmm=local_now.strftime("%H:%M"),
         timezone=cfg.clinic.timezone,
+        calendar_table=_calendar_table(cfg, local_now),
         max_slots=cfg.max_slots_offered,
         default_service=cfg.default_service,
         service_lines=_service_lines(),

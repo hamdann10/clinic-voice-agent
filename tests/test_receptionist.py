@@ -1,6 +1,9 @@
 import json
-from datetime import date, time
+from datetime import date, datetime, time, timezone
 
+import httpx
+
+from app.booking.clinic_bot_store import ClinicBotStore
 from app.booking.models import BookingRequest
 from app.brain.llm import (
     LLMRateLimited,
@@ -97,6 +100,71 @@ def test_caller_phone_context_keeps_number_confirmation():
     assert "വിളിച്ച നമ്പറിൽ തന്നെയാണോ?" in text
     assert "Do not ask them to say or read back the number" in text
     assert "different number" in text
+
+
+def test_system_prompt_has_ist_calendar_table(cfg, fixed_clock):
+    prompt = build_system_prompt(cfg, fixed_clock.now())
+
+    assert "DATE REFERENCE TABLE (Asia/Kolkata clinic time)" in prompt
+    assert "Day 0: ഇന്ന് (Today) | 2026-11-24 | Tuesday | ചൊവ്വ" in prompt
+    assert "Day 1: നാളെ (Tomorrow) | 2026-11-25 | Wednesday | ബുധൻ" in prompt
+    assert (
+        "Day 2: മറ്റന്നാൾ (Day after tomorrow) | 2026-11-26 | Thursday | വ്യാഴം"
+    ) in prompt
+    assert "2026-11-29 | Sunday | ഞായർ | CLOSED" in prompt
+    assert "OPEN 09:00-19:00, lunch 13:00-14:00" in prompt
+    assert "Never guess a weekday name" in prompt
+    assert "offer Saturday or Monday slots instead" in prompt
+
+
+def test_calendar_table_converts_utc_clock_to_ist(cfg):
+    utc_now = datetime(2026, 11, 24, 20, 30, tzinfo=timezone.utc)
+
+    prompt = build_system_prompt(cfg, utc_now)
+
+    # 20:30 UTC is 02:00 IST on the next day.
+    assert "Day 0: ഇന്ന് (Today) | 2026-11-25 | Wednesday | ബുധൻ" in prompt
+    assert "Today is Wednesday, 2026-11-25." in prompt
+
+
+def test_keyterms_cover_relative_days_and_lock_malayalam_stt(cfg):
+    for term in (
+        "മറ്റന്നാൾ",
+        "നാളെ",
+        "ഇന്ന്",
+        "ശനിയാഴ്ച",
+        "ഞായറാഴ്ച",
+        "തിങ്കളാഴ്ച",
+    ):
+        assert term in cfg.keyterms
+    assert cfg.speech.language_code == "ml-IN"
+
+
+async def test_store_check_availability_includes_weekday():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "clinic_open": False,
+                "slots": [],
+                "date": "2026-11-29",
+            },
+        )
+
+    store = ClinicBotStore(
+        base_url="https://clinic-bot.test",
+        internal_api_key="test-key",
+        transport=httpx.MockTransport(handler),
+    )
+
+    result = await store.check_availability("2026-11-29")
+
+    assert result["ok"] is True
+    assert result["date"] == "2026-11-29"
+    assert result["weekday"] == "Sunday"
+    assert result["clinic_open"] is False
+    await store.aclose()
 
 
 async def test_text_only_reply(cfg, fixed_clock, memory_store):

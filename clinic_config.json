@@ -52,7 +52,17 @@
       "working_hours": { "mon": [["10:00", "13:00"]], "wed": [["10:00", "13:00"]], "fri": [["16:00", "19:00"]] }
     }
   ],
-  "keyterms": ["Dero Skin Clinic", "Edappally", "Kochi"],
+  "keyterms": [
+    "Dero Skin Clinic",
+    "Edappally",
+    "Kochi",
+    "മറ്റന്നാൾ",
+    "നാളെ",
+    "ഇന്ന്",
+    "ശനിയാഴ്ച",
+    "ഞായറാഴ്ച",
+    "തിങ്കളാഴ്ച"
+  ],
   "knowledge_base": [
     {
       "category": "General",
