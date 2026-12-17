@@ -1,4 +1,5 @@
 import json
+import logging
 from datetime import date, datetime, time, timezone
 
 import httpx
@@ -12,6 +13,7 @@ from app.brain.llm import (
     ScriptedLLMClient,
 )
 from app.brain.receptionist import (
+    BRAIN_TOOL_SCHEMAS,
     BrainTextDelta,
     BrainToolFinished,
     BrainToolStarted,
@@ -23,6 +25,7 @@ from app.brain.receptionist import (
 )
 from app.brain.prompts import build_system_prompt
 from app.brain.tools import ToolExecutor
+from app.speech.tts_normalizer import normalize_for_tts
 
 
 def make_brain(
@@ -75,22 +78,23 @@ def test_system_prompt_collects_name_without_speaking_it(cfg, fixed_clock):
     assert "book_appointment.patient_name" in prompt
     assert "log_callback_request notes" in prompt
     assert (
-        "Phone known? Ask once: വിളിച്ച ഈ നമ്പറിൽ തന്നെ നാളെ ഉച്ചയ്ക്ക് "
-        "2 മണിക്ക് Skin Consultation ബുക്ക് ചെയ്യട്ടെ?\n"
+        "Phone known? Ask once with the caller's exact selected date, time, "
+        "and service: വിളിച്ച ഈ നമ്പറിൽ തന്നെ <DAY_LABEL> "
+        "<PERIOD_AND_12H_TIME> <SERVICE> ബുക്ക് ചെയ്യട്ടെ?\n"
     ) in prompt
     assert (
-        "Phone just collected? Ask once: നാളെ ഉച്ചയ്ക്ക് 2 മണിക്ക് "
-        "Skin Consultation ബുക്ക് ചെയ്യട്ടെ?\n"
+        "Phone just collected? Ask once with the caller's exact selected "
+        "date, time, and service: <DAY_LABEL> <PERIOD_AND_12H_TIME> "
+        "<SERVICE> ബുക്ക് ചെയ്യട്ടെ?\n"
     ) in prompt
     assert "വിളിച്ച നമ്പറിൽ തന്നെയാണോ?" not in prompt
     assert "ശരി, നമ്പർ ഒന്ന് പറയാമോ?" in prompt
     assert (
-        "Receptionist: വിളിച്ച ഈ നമ്പറിൽ തന്നെ നാളെ വൈകുന്നേരം 4:30-ന് "
-        "Dr. Meera-നെ Skin Consultation ബുക്ക് ചെയ്യട്ടെ?"
+        "Receptionist: വിളിച്ച ഈ നമ്പറിൽ തന്നെ <DAY_LABEL> "
+        "<PERIOD_AND_12H_TIME> <SERVICE> ബുക്ക് ചെയ്യട്ടെ?"
     ) in prompt
     assert (
-        "ശരി, നാളെ ഉച്ചയ്ക്ക് 2 മണിക്ക് Dr. Meera-നെ Skin "
-        "Consultation ബുക്ക് ചെയ്തിട്ടുണ്ട്. "
+        "ശരി, <DAY_LABEL> <PERIOD_AND_12H_TIME> ബുക്ക് ചെയ്തിട്ടുണ്ട്. "
         "വിവരങ്ങൾ വാട്സ്ആപ്പിൽ അയച്ചിട്ടുണ്ട്."
     ) in prompt
     assert (
@@ -122,13 +126,122 @@ def test_caller_phone_context_keeps_number_confirmation():
     text = CALLER_PHONE_CONTEXT.format(phone="9876543210")
 
     assert (
-        "വിളിച്ച ഈ നമ്പറിൽ തന്നെ നാളെ ഉച്ചയ്ക്ക് 2 മണിക്ക് "
-        "Skin Consultation ബുക്ക് ചെയ്യട്ടെ?"
+        "വിളിച്ച ഈ നമ്പറിൽ തന്നെ <DAY_LABEL> <PERIOD_AND_12H_TIME> "
+        "<SERVICE> ബുക്ക് ചെയ്യട്ടെ?"
     ) in text
     assert "വിളിച്ച നമ്പറിൽ തന്നെയാണോ?" not in text
+    assert "2 മണിക്ക്" not in text
+    assert "നാളെ" not in text
     assert "ശരി, നമ്പർ ഒന്ന് പറയാമോ?" in text
+    assert "NEVER reuse any placeholder or example time or date" in text
     assert "Do not ask them to say or read back the number" in text
     assert "different number" in text
+
+
+def test_system_prompt_removes_hardcoded_example_times_and_adds_mapping(
+    cfg, fixed_clock
+):
+    prompt = build_system_prompt(cfg, fixed_clock.now())
+
+    assert "2 മണിക്ക്" not in prompt
+    assert "ഉച്ചയ്ക്ക് 2 മണിക്ക്" not in prompt
+    assert "10:30" not in prompt
+    assert "4:30" not in prompt
+    assert "<DAY_LABEL>" in prompt
+    assert "<PERIOD_AND_12H_TIME>" in prompt
+    assert "<SERVICE>" in prompt
+    assert (
+        "Morning (AM): 9 AM = 09:00, 10 AM = 10:00, 11 AM = 11:00, "
+        "12 PM = 12:00"
+    ) in prompt
+    assert (
+        "Afternoon/Evening (PM): 2 PM = 14:00, 3 PM = 15:00, "
+        "4 PM = 16:00, 5 PM = 17:00, 6 PM = 18:00"
+    ) in prompt
+    assert "NEVER reuse any placeholder, example, or earlier slot time" in prompt
+    assert (
+        "that exact requested time is unavailable BEFORE offering any "
+        "alternatives"
+    ) in prompt
+
+
+def test_brain_tool_descriptions_include_time_mapping():
+    schemas = {
+        schema["function"]["name"]: schema["function"]
+        for schema in BRAIN_TOOL_SCHEMAS
+    }
+    for name in ("check_availability", "book_appointment"):
+        description = schemas[name]["description"]
+        assert "4 PM = 16:00" in description
+        assert "2 PM = 14:00" in description
+    availability = schemas["check_availability"]["parameters"]["properties"]
+    booking = schemas["book_appointment"]["parameters"]["properties"]
+    assert "4 PM = 16:00" in availability["preferred_time"]["description"]
+    assert "4 PM = 16:00" in booking["time_slot"]["description"]
+
+
+def test_pre_tts_normalizer_keeps_four_pm_exact():
+    four = normalize_for_tts("നിങ്ങളുടെ slot 4:00 PM ആണ്.")
+    assert "വൈകുന്നേരം 4 മണി" in four
+    assert "ഉച്ചയ്ക്ക് 2" not in four
+    assert "2 മണി" not in four
+
+    half = normalize_for_tts("നിങ്ങളുടെ slot 4:30 PM ആണ്.")
+    assert "വൈകുന്നേരം 4:30" in half
+    assert "ഉച്ചയ്ക്ക് 2" not in half
+    assert "4:30" in half
+
+    assert "വൈകുന്നേരം 4 മണി" in normalize_for_tts(
+        "നിങ്ങളുടെ slot 16:00 ആണ്."
+    )
+    assert "ഉച്ചയ്ക്ക് 2 മണി" in normalize_for_tts(
+        "നിങ്ങളുടെ slot 14:00 ആണ്."
+    )
+
+
+async def test_book_appointment_logs_tool_slot_without_pii(
+    cfg, fixed_clock, memory_store, caplog
+):
+    book_call = LLMToolCall(
+        id="call_slot_log",
+        name="book_appointment",
+        arguments_json=json.dumps(
+            {
+                "patient_name": "Rahul Menon",
+                "phone_number": "9876543210",
+                "date": "2026-11-25",
+                "time_slot": "4:00 PM",
+                "doctor_name": "meera",
+                "reason": "Skin Consultation",
+            }
+        ),
+    )
+    brain, llm, tools = make_brain(
+        cfg,
+        fixed_clock,
+        memory_store,
+        [[book_call], [LLMTextDelta("ശരി.")]],
+    )
+    state = ConversationState(
+        session_id="sess_slot_log", caller_phone="9876543210"
+    )
+    brain.start(state)
+
+    with caplog.at_level(logging.INFO, logger="app.brain.receptionist"):
+        await collect(brain, state, "അതെ")
+
+    lines = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "app.brain.receptionist"
+        and record.getMessage().startswith("book_appointment_")
+    ]
+    assert "book_appointment_invoked tool_slot=16:00" in lines
+    assert "book_appointment_confirmed tool_slot=16:00" in lines
+    assert all(line.isascii() for line in lines)
+    assert all(
+        "Rahul" not in line and "9876543210" not in line for line in lines
+    )
 
 
 def test_system_prompt_has_ist_calendar_table(cfg, fixed_clock):

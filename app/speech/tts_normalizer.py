@@ -41,7 +41,7 @@ _TERM_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
 )
 
 _TIME_RE = re.compile(
-    r"(?<![\d:])(\d{1,2}):(\d{2})\s*(AM|PM)\b", re.IGNORECASE
+    r"(?<![\d:])(\d{1,2}):(\d{2})(?:\s*(AM|PM)\b)?(?!\d)", re.IGNORECASE
 )
 
 
@@ -58,13 +58,24 @@ def _malayalam_period(hour: int, meridiem: str) -> str:
 def _replace_time(match: re.Match[str]) -> str:
     hour = int(match.group(1))
     minute = int(match.group(2))
-    meridiem = match.group(3).upper()
-    if not 1 <= hour <= 12 or not 0 <= minute <= 59:
+    meridiem = (match.group(3) or "").upper()
+    if not 0 <= minute <= 59:
         return match.group(0)
-    period = _malayalam_period(hour, meridiem)
+    if meridiem:
+        if not 1 <= hour <= 12:
+            return match.group(0)
+        display_hour = hour
+        period = _malayalam_period(hour, meridiem)
+    else:
+        # Only convert unambiguous 24-hour values (13:00-23:59); bare
+        # 1:00-12:59 values are left as the model wrote them.
+        if not 13 <= hour <= 23:
+            return match.group(0)
+        display_hour = hour - 12
+        period = _malayalam_period(display_hour, "PM")
     if minute == 0:
-        return f"{period} {hour} മണി"
-    return f"{period} {hour}:{minute:02d}"
+        return f"{period} {display_hour} മണി"
+    return f"{period} {display_hour}:{minute:02d}"
 
 
 def normalize_for_tts(text: str) -> str:

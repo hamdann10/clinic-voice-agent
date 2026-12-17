@@ -73,10 +73,12 @@ CALL_ENDING_RULES = (
 CALLER_PHONE_CONTEXT = (
     "The caller is phoning from {phone}; use this as the booking phone. Do not "
     "ask them to say or read back the number. In the final confirmation put "
-    "this number first with a single question such as "
-    "'വിളിച്ച ഈ നമ്പറിൽ തന്നെ നാളെ ഉച്ചയ്ക്ക് 2 മണിക്ക് Skin Consultation ബുക്ക് ചെയ്യട്ടെ?' "
-    "and never add a second question after ബുക്ക് ചെയ്യട്ടെ. If they confirm, "
-    "use this number; if they say it is for a different number, ask only "
+    "this number first with a single question using the exact selected slot: "
+    "'വിളിച്ച ഈ നമ്പറിൽ തന്നെ <DAY_LABEL> <PERIOD_AND_12H_TIME> <SERVICE> ബുക്ക് ചെയ്യട്ടെ?' "
+    "and never add a second question after ബുക്ക് ചെയ്യട്ടെ. NEVER reuse any "
+    "placeholder or example time or date; always substitute the caller's "
+    "actual selected date and 12-hour time. If they confirm, use this number; "
+    "if they say it is for a different number, ask only "
     "'ശരി, നമ്പർ ഒന്ന് പറയാമോ?' and use that number."
 )
 
@@ -203,8 +205,35 @@ RESCHEDULE_APPOINTMENT_SCHEMA: dict = {
     },
 }
 
+_TIME_MAPPING_TOOL_HINT = (
+    " Exact 12-hour to 24-hour mapping: 9 AM = 09:00, 10 AM = 10:00, "
+    "11 AM = 11:00, 12 PM = 12:00, 2 PM = 14:00, 3 PM = 15:00, "
+    "4 PM = 16:00, 5 PM = 17:00, 6 PM = 18:00. Never shift 4 PM to "
+    "14:00 or silently substitute another slot."
+)
+
+
+def _with_time_mapping_hint(schema: dict) -> dict:
+    name = schema.get("function", {}).get("name")
+    if name not in ("check_availability", "book_appointment"):
+        return schema
+    copied = json.loads(json.dumps(schema))
+    function = copied["function"]
+    function["description"] = (
+        f"{function.get('description', '')}{_TIME_MAPPING_TOOL_HINT}"
+    ).strip()
+    properties = function.get("parameters", {}).get("properties", {})
+    for field in ("preferred_time", "time_slot"):
+        if field in properties:
+            properties[field]["description"] = (
+                f"{properties[field].get('description', '')}"
+                f"{_TIME_MAPPING_TOOL_HINT}"
+            ).strip()
+    return copied
+
+
 BRAIN_TOOL_SCHEMAS: list[dict] = [
-    *TOOL_SCHEMAS,
+    *[_with_time_mapping_hint(schema) for schema in TOOL_SCHEMAS],
     LOOKUP_BOOKINGS_SCHEMA,
     CANCEL_APPOINTMENT_SCHEMA,
     RESCHEDULE_APPOINTMENT_SCHEMA,
@@ -359,6 +388,24 @@ def _prepare_booking_arguments(
     return json.dumps(args, ensure_ascii=False)
 
 
+def _safe_tool_slot(arguments_json: str) -> str:
+    raw = str(_safe_arguments(arguments_json).get("time_slot") or "").strip()
+    slot = to_hhmm(raw) or raw
+    if re.fullmatch(r"\d{1,2}:\d{2}", slot):
+        hour, minute = slot.split(":")
+        return f"{int(hour):02d}:{minute}"
+    cleaned = re.sub(r"[^0-9: -]", "", slot)
+    return cleaned[:12] or "unknown"
+
+
+def _log_booking_slot(event: str, arguments_json: str) -> None:
+    logger.info(
+        "book_appointment_%s tool_slot=%s",
+        event,
+        _safe_tool_slot(arguments_json),
+    )
+
+
 def _end_call_reason(arguments_json: str) -> str:
     raw = _safe_arguments(arguments_json).get("reason")
     if not isinstance(raw, str) or not raw.strip():
@@ -469,6 +516,7 @@ class ReceptionistBrain:
         """Record a confirmed booking; the store already notified clinic-bot."""
         if not isinstance(result, dict) or not result.get("ok"):
             return
+        _log_booking_slot("confirmed", arguments_json)
         state.booking_succeeded = True
         state.new_booking_created = True
         args = _safe_arguments(arguments_json)
@@ -682,6 +730,7 @@ class ReceptionistBrain:
                                     chunk.arguments_json,
                                     state.caller_phone,
                                 )
+                                _log_booking_slot("invoked", booking_args)
                                 task = asyncio.ensure_future(
                                     self._tools.execute(
                                         chunk.name, booking_args
