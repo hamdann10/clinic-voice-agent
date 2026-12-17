@@ -131,12 +131,15 @@ class GroqLLMClient:
         kwargs: dict[str, Any] = {
             "messages": messages,
             "stream": True,
+            # Sarvam runs best with a stable, low temperature. Do not pair it
+            # with top_p, which would override this setting.
             "temperature": (
-                self._settings.sarvam_temperature
+                0.1
                 if provider.name == "sarvam"
                 else self._settings.groq_temperature
             ),
             "frequency_penalty": 0.4,
+            "parallel_tool_calls": False,
             "extra_body": {
                 "reasoning_effort": (
                     self._settings.sarvam_reasoning_effort
@@ -152,8 +155,6 @@ class GroqLLMClient:
         if tools:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = "auto"
-            # The brain handles one tool call per turn.
-            kwargs["parallel_tool_calls"] = False
         return kwargs
 
     @staticmethod

@@ -408,6 +408,7 @@ class VoiceSession:
             "tts_start": None,
             "tts_first_chunk": None,
             "first_audio": None,
+            "assistant_transcript": False,
         }
         self._current_metrics = metrics
         task = asyncio.create_task(self._run_turn(turn_id, user_text, metrics))
@@ -416,8 +417,42 @@ class VoiceSession:
         )
         self._turn_task = task
 
+    def _is_ghost_turn(
+        self, metrics: TurnMetrics, telemetry: dict
+    ) -> bool:
+        """A cancelled turn that never produced a transcript or any metric."""
+        if telemetry.get("assistant_transcript"):
+            return False
+        if (
+            metrics.t_llm_first_token is not None
+            or metrics.t_tool_start is not None
+            or metrics.t_tool_end is not None
+            or metrics.t_first_text_queued is not None
+            or metrics.t_tts_first_audio is not None
+            or metrics.tool_ms_total > 0
+            or metrics.tools
+        ):
+            return False
+        return not (
+            telemetry.get("llm_first") is not None
+            or telemetry.get("tool_start") is not None
+            or telemetry.get("tool_names")
+            or telemetry.get("tts_start") is not None
+            or telemetry.get("tts_first_chunk") is not None
+            or telemetry.get("first_audio") is not None
+            or float(telemetry.get("tool_ms", 0.0) or 0.0) > 0
+        )
+
     def _write_metrics(self, metrics: TurnMetrics) -> None:
         """Write one line per turn, including turns cancelled before running."""
+        telemetry = self._turn_telemetry.get(metrics.turn_id, {})
+        ghost = self._is_ghost_turn(metrics, telemetry)
+        if ghost:
+            # A barge-in before any transcript/tool/TTS leaves an empty ghost
+            # turn. Keep it out of telemetry and do not count it as a caller
+            # turn (which would skew unbooked-call reporting).
+            self._turn_telemetry.pop(metrics.turn_id, None)
+            self._user_turns = max(0, self._user_turns - 1)
         try:
             self.metrics_sink.write(metrics)
         except Exception:  # noqa: BLE001 - metrics must never break a call
@@ -425,6 +460,8 @@ class VoiceSession:
                 "metrics_write_failed session_id=%s",
                 self.session_id,
             )
+        if ghost:
+            return
         try:
             self._log_turn_metrics(metrics)
         except Exception:  # noqa: BLE001 - telemetry must never break a call
@@ -454,7 +491,12 @@ class VoiceSession:
             for name in telemetry.get("tool_names", [])
         ]
         tool_label = ",".join(name for name in tools if name) or "none"
-        tool_ms = max(0, int(round(float(telemetry.get("tool_ms", 0.0)))))
+        tool_ms = max(
+            0,
+            int(
+                round(float(telemetry.get("tool_ms", 0.0) or 0.0) * 1000.0)
+            ),
+        )
         tts_ttfb_ms = elapsed_ms(
             telemetry.get("tts_start"), telemetry.get("tts_first_chunk")
         )
@@ -495,6 +537,7 @@ class VoiceSession:
                 "tts_start": None,
                 "tts_first_chunk": None,
                 "first_audio": None,
+                "assistant_transcript": False,
             }
             self._turn_telemetry[turn_id] = telemetry
         tts_queue: asyncio.Queue[str | None] = asyncio.Queue()
@@ -673,6 +716,7 @@ class VoiceSession:
                     else:
                         await queue_text("", flush=True)
                     metrics.fallback_used = event.fallback_used
+                    telemetry["assistant_transcript"] = True
                     await self.transport.send_event(
                         ServerTranscript(
                             role="assistant",

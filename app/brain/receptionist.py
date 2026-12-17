@@ -14,7 +14,9 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
 from typing import AsyncIterator
+from zoneinfo import ZoneInfo
 
 from app.brain.llm import (
     LLMClient,
@@ -34,7 +36,11 @@ from app.booking.clinic_bot_store import (
     to_hhmm,
 )
 from app.booking.models import BookingStoreError
-from app.brain.tools import TOOL_SCHEMAS, ToolExecutor
+from app.brain.tools import (
+    TOOL_SCHEMAS,
+    ToolExecutor,
+    resolve_service,
+)
 from app.clock import Clock
 from app.config import ClinicConfig
 
@@ -248,6 +254,32 @@ _CHANGE_TOOLS = {
 
 _ID_FIELDS = ("booking_id", "callback_id")
 
+_CLINIC_TZ = ZoneInfo("Asia/Kolkata")
+_WEEKDAY_ML = {
+    0: "തിങ്കൾ",
+    1: "ചൊവ്വ",
+    2: "ബുധൻ",
+    3: "വ്യാഴം",
+    4: "വെള്ളി",
+    5: "ശനി",
+    6: "ഞായർ",
+}
+_WEEKDAY_EN = {
+    "monday": 0,
+    "tuesday": 1,
+    "wednesday": 2,
+    "thursday": 3,
+    "friday": 4,
+    "saturday": 5,
+    "sunday": 6,
+}
+_OTHER_DAY_PHRASES_ML = ("മറ്റേ", "വേറെ ദിവസം", "അടുത്ത")
+_OTHER_DAY_PHRASES_EN = (
+    "another day",
+    "different day",
+    "other day",
+    "next day",
+)
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?।])\s+")
 _MAX_SENTENCE_BUFFER = 120
@@ -307,6 +339,11 @@ class ConversationState:
     booking_succeeded: bool = False
     new_booking_created: bool = False
     patient_name: str | None = None
+    availability_cache: dict[tuple[str, str], dict] = field(
+        default_factory=dict
+    )
+    offered_dates: list[str] = field(default_factory=list)
+    active_date: str | None = None
 
 
 def _count_letters(text: str) -> int:
@@ -398,12 +435,107 @@ def _safe_tool_slot(arguments_json: str) -> str:
     return cleaned[:12] or "unknown"
 
 
+def _safe_log_token(value: object) -> str:
+    """ASCII-safe, short token for structured logs."""
+    cleaned = re.sub(r"[^0-9A-Za-z-]", "", str(value or ""))
+    return cleaned[:24] or "unknown"
+
+
+def _safe_tool_date(arguments_json: str) -> str:
+    raw = str(_safe_arguments(arguments_json).get("date") or "").strip()
+    try:
+        return date.fromisoformat(raw).isoformat()
+    except (TypeError, ValueError):
+        return _safe_log_token(raw)[:10] or "unknown"
+
+
 def _log_booking_slot(event: str, arguments_json: str) -> None:
     logger.info(
-        "book_appointment_%s tool_slot=%s",
+        "book_appointment_%s tool_slot=%s tool_date=%s",
         event,
         _safe_tool_slot(arguments_json),
+        _safe_tool_date(arguments_json),
     )
+
+
+def _clinic_today(now: datetime) -> date:
+    if now.tzinfo is None:
+        return now.date()
+    return now.astimezone(_CLINIC_TZ).date()
+
+
+def _mentioned_dates(text: str, today: date) -> tuple[set[date], bool]:
+    """Return explicit dates mentioned in ``text`` and a generic other-day flag."""
+    folded = (text or "").casefold()
+    mentioned: set[date] = set()
+    generic = any(marker in text for marker in _OTHER_DAY_PHRASES_ML) or any(
+        marker in folded for marker in _OTHER_DAY_PHRASES_EN
+    )
+
+    for marker, offset in (
+        ("മറ്റന്നാൾ", 2),
+        ("നാളെ", 1),
+        ("ഇന്ന്", 0),
+    ):
+        if marker in text:
+            mentioned.add(today + timedelta(days=offset))
+    for marker, offset in (
+        ("day after tomorrow", 2),
+        ("day after", 2),
+        ("tomorrow", 1),
+        ("today", 0),
+    ):
+        if marker in folded:
+            mentioned.add(today + timedelta(days=offset))
+
+    for marker, weekday in _WEEKDAY_EN.items():
+        if marker in folded:
+            ahead = (weekday - today.weekday()) % 7
+            mentioned.add(today + timedelta(days=ahead))
+    for weekday, marker in _WEEKDAY_ML.items():
+        if marker in text:
+            ahead = (weekday - today.weekday()) % 7
+            mentioned.add(today + timedelta(days=ahead))
+
+    for match in re.finditer(
+        r"(?<!\d)(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)", text
+    ):
+        try:
+            mentioned.add(
+                date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+            )
+        except ValueError:
+            pass
+    for match in re.finditer(
+        r"(?<!\d)(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})(?!\d)", text
+    ):
+        try:
+            year = int(match.group(3))
+            if year < 100:
+                year += 2000
+            mentioned.add(date(year, int(match.group(2)), int(match.group(1))))
+        except ValueError:
+            pass
+    for match in re.finditer(
+        r"(?<!\d)(\d{1,2})/(\d{1,2})(?!\d)", text
+    ):
+        try:
+            mentioned.add(
+                date(today.year, int(match.group(2)), int(match.group(1)))
+            )
+        except ValueError:
+            pass
+
+    return mentioned, generic
+
+
+def _transcript_requests_other_date(
+    user_text: str, active_date: str, now: datetime
+) -> bool:
+    mentioned, generic = _mentioned_dates(user_text, _clinic_today(now))
+    if generic:
+        return True
+    return any(day.isoformat() != active_date for day in mentioned)
 
 
 def _end_call_reason(arguments_json: str) -> str:
@@ -590,6 +722,84 @@ class ReceptionistBrain:
 
         return {"ok": False, "error": "unknown_tool"}
 
+    def _should_block_availability(
+        self,
+        state: ConversationState,
+        requested_date: str,
+        user_text: str,
+    ) -> bool:
+        if not state.offered_dates or not state.active_date:
+            return False
+        if requested_date == state.active_date:
+            return False
+        # If the latest checked date had no open slots (or was closed), the
+        # model may try the next day. Only block while the active checked date
+        # still has available slots and the caller did not ask for another day.
+        if state.active_date not in state.offered_dates:
+            return False
+        if _transcript_requests_other_date(
+            user_text, state.active_date, self._clock.now()
+        ):
+            return False
+        return True
+
+    async def _execute_check_availability(
+        self,
+        arguments_json: str,
+        state: ConversationState,
+        user_text: str,
+    ) -> dict:
+        args = _safe_arguments(arguments_json)
+        raw_date = str(args.get("date") or "").strip()
+        try:
+            requested_day = date.fromisoformat(raw_date)
+        except (TypeError, ValueError):
+            return await self._tools.execute(
+                "check_availability", arguments_json
+            )
+        requested_date = requested_day.isoformat()
+
+        service = resolve_service(args.get("service"))
+        cache_service = service or str(args.get("service") or "").strip()
+        cache_key = (requested_date, cache_service)
+        cached = state.availability_cache.get(cache_key)
+        if isinstance(cached, dict):
+            result = dict(cached)
+            result["already_checked"] = True
+            return result
+
+        if self._should_block_availability(
+            state, requested_date, user_text
+        ):
+            active_date = state.active_date or ""
+            logger.info(
+                "availability_blocked requested_date=%s active_date=%s",
+                _safe_log_token(requested_date),
+                _safe_log_token(active_date),
+            )
+            return {
+                "ok": True,
+                "blocked_reason": "caller_did_not_request_new_date",
+                "active_date": active_date,
+                "instruction": (
+                    "Continue booking on active_date without mentioning "
+                    "other dates."
+                ),
+            }
+
+        result = await self._tools.execute(
+            "check_availability", arguments_json
+        )
+        if isinstance(result, dict) and result.get("ok"):
+            had_slots = bool(
+                result.get("total_free") or result.get("slots")
+            )
+            state.availability_cache[cache_key] = dict(result)
+            state.active_date = requested_date
+            if had_slots and requested_date not in state.offered_dates:
+                state.offered_dates.append(requested_date)
+        return result
+
     # ---- session lifecycle -------------------------------------------
     def start(self, state: ConversationState) -> None:
         state.messages.append(
@@ -757,6 +967,12 @@ class ReceptionistBrain:
                                         )
                                     )
                                     raise
+                            elif chunk.name == "check_availability":
+                                result = await self._execute_check_availability(
+                                    chunk.arguments_json,
+                                    state,
+                                    user_text,
+                                )
                             elif chunk.name in _CHANGE_TOOLS:
                                 result = await self._execute_change_tool(
                                     chunk.name,

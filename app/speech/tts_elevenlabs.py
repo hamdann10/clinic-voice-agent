@@ -21,6 +21,7 @@ import base64
 import binascii
 import json
 import logging
+import time
 from contextlib import suppress
 from typing import AsyncIterator, Literal
 
@@ -45,6 +46,10 @@ OUTPUT_SAMPLE_RATE = 24000
 OUTPUT_FORMAT = "pcm_24000"
 MAX_TEXT_CHARS = 2500
 FIRST_AUDIO_TIMEOUT_S = 8.0
+# ElevenLabs closes an idle stream-input socket once its input timeout fires
+# (normally ~15 s). Reopen proactively before sending new text on a stale
+# socket, and retry one pre-audio failure transparently.
+IDLE_RECONNECT_S = 15.0
 # Lower than the [120, 160, 250, 290] default: short clinic replies should
 # start speaking as soon as the first clause arrives.
 CHUNK_LENGTH_SCHEDULE = [50, 120, 200, 260]
@@ -169,6 +174,74 @@ def parse_elevenlabs_message(
     return "other", None
 
 
+class _RetryableTTSFailure(TTSError):
+    """Pre-audio socket failure that may be retried on a fresh connection."""
+
+
+class _StaleSocket(Exception):
+    """Raised when a socket has been idle too long before sending text."""
+
+    def __init__(self, next_index: int) -> None:
+        super().__init__("stale_socket")
+        self.next_index = next_index
+
+
+class _ReplayableTextStream:
+    """Buffer text chunks so a retry can resend everything from the start."""
+
+    def __init__(self, source: AsyncIterator[str]) -> None:
+        self._source = source
+        self._chunks: list[str] = []
+        self._done = False
+        self._error: BaseException | None = None
+        self._wake = asyncio.Event()
+        self._task: asyncio.Task[None] | None = asyncio.create_task(
+            self._read()
+        )
+
+    async def _read(self) -> None:
+        try:
+            async for chunk in self._source:
+                self._chunks.append(chunk)
+                self._wake.set()
+        except asyncio.CancelledError:
+            raise
+        except BaseException as exc:  # noqa: BLE001 - replay reader boundary
+            self._error = exc
+        finally:
+            self._done = True
+            self._wake.set()
+
+    async def get(self, index: int) -> str | None:
+        while True:
+            if index < len(self._chunks):
+                return self._chunks[index]
+            if self._error is not None:
+                raise self._error
+            if self._done:
+                return None
+            self._wake.clear()
+            if (
+                index < len(self._chunks)
+                or self._done
+                or self._error is not None
+            ):
+                continue
+            await self._wake.wait()
+
+    async def aclose(self) -> None:
+        task, self._task = self._task, None
+        if task is not None:
+            if not task.done():
+                task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await task
+        close = getattr(self._source, "aclose", None)
+        if close is not None:
+            with suppress(asyncio.CancelledError, Exception):
+                await close()
+
+
 class ElevenLabsTTSClient:
     def __init__(
         self,
@@ -196,9 +269,23 @@ class ElevenLabsTTSClient:
         self._warm_task: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
         self._closed = False
+        self._last_text_sent_at: float | None = None
+        self._ws_last_text_sent_at: dict[int, float] = {}
 
     def _url(self) -> str:
         return build_stream_url(self._voice_id, self._model_id)
+
+    def _mark_text_sent(self, ws: ClientConnection) -> None:
+        now = time.monotonic()
+        self._last_text_sent_at = now
+        self._ws_last_text_sent_at[id(ws)] = now
+
+    def _ws_is_idle(self, ws: ClientConnection) -> bool:
+        last = self._ws_last_text_sent_at.get(id(ws))
+        if last is None:
+            # A connection without an activity stamp is not trusted as fresh.
+            return True
+        return (time.monotonic() - last) >= IDLE_RECONNECT_S
 
     async def _open(self) -> ClientConnection:
         try:
@@ -224,12 +311,16 @@ class ElevenLabsTTSClient:
             else:
                 init = build_init_message(self._cfg)
             await ws.send(json.dumps(init))
+            # The initial handshake is enough activity to keep the socket
+            # fresh; a spare older than IDLE_RECONNECT_S will be replaced.
+            self._mark_text_sent(ws)
         except Exception:
             await self._close_ws(ws)
             raise
         return ws
 
     async def _close_ws(self, ws: ClientConnection) -> None:
+        self._ws_last_text_sent_at.pop(id(ws), None)
         try:
             await ws.close()
         except Exception:  # noqa: BLE001 - best effort
@@ -274,32 +365,55 @@ class ElevenLabsTTSClient:
             except Exception:  # noqa: BLE001 - warming is best effort
                 return
 
+    async def _acquire_socket(self) -> ClientConnection:
+        ws = await self._take_spare()
+        if ws is not None and self._ws_is_idle(ws):
+            logger.info("elevenlabs_ws_idle_reconnect")
+            await self._close_ws(ws)
+            ws = None
+        if ws is None:
+            ws = await self._open()
+        return ws
+
     async def _pump_text(
         self,
         ws: ClientConnection,
-        text_chunks: AsyncIterator[str],
+        reader: _ReplayableTextStream,
         flush_sent: asyncio.Event,
+        start_index: int = 0,
     ) -> None:
-        async for chunk in text_chunks:
+        index = start_index
+        while True:
+            chunk = await reader.get(index)
+            if chunk is None:
+                break
             text = (chunk or "").strip()
-            if not text:
-                continue
-            if len(text) > MAX_TEXT_CHARS:
-                raise TTSError("text_too_long")
-            if self._dialogue:
-                # Text-to-Dialogue: each input names the voice it belongs to.
-                await ws.send(
-                    json.dumps(
-                        {
-                            "inputs": [
-                                {"text": f"{text} ", "voice_id": self._voice_id}
-                            ]
-                        }
+            if text:
+                if self._ws_is_idle(ws):
+                    # The chunk at ``index`` has not been sent yet; leave it
+                    # for the fresh socket so no text is dropped.
+                    raise _StaleSocket(index)
+                if len(text) > MAX_TEXT_CHARS:
+                    raise TTSError("text_too_long")
+                if self._dialogue:
+                    # Text-to-Dialogue: each input names the voice it belongs to.
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "inputs": [
+                                    {
+                                        "text": f"{text} ",
+                                        "voice_id": self._voice_id,
+                                    }
+                                ]
+                            }
+                        )
                     )
-                )
-            else:
-                # Realtime TTS expects each text message to end with a space.
-                await ws.send(json.dumps({"text": f"{text} "}))
+                else:
+                    # Realtime TTS expects each text message to end with a space.
+                    await ws.send(json.dumps({"text": f"{text} "}))
+                self._mark_text_sent(ws)
+            index += 1
         if self._dialogue:
             # Flushes the remaining audio and ends the turn.
             flush_sent.set()
@@ -309,27 +423,17 @@ class ElevenLabsTTSClient:
             flush_sent.set()
             await ws.send(json.dumps({"text": ""}))
 
-    async def synthesize_stream(
-        self, text_chunks: AsyncIterator[str]
+    async def _stream_once(
+        self,
+        ws: ClientConnection,
+        reader: _ReplayableTextStream,
+        start_index: int,
     ) -> AsyncIterator[bytes]:
-        if self._closed:
-            raise TTSError("client_closed")
-
-        ws = await self._take_spare()
-        if ws is None:
-            try:
-                ws = await self._open()
-            except TTSError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - boundary
-                raise TTSError(f"connect_failed: {exc}") from exc
-
-        self._schedule_warm()
         # Set once the flush frame is on the wire, so a plain socket close
         # afterwards is the normal end of a turn rather than an error.
         flush_sent = asyncio.Event()
         send_task: asyncio.Task[None] | None = asyncio.create_task(
-            self._pump_text(ws, text_chunks, flush_sent)
+            self._pump_text(ws, reader, flush_sent, start_index)
         )
         recv_task: asyncio.Task[str] = asyncio.create_task(ws.recv())
         loop = asyncio.get_running_loop()
@@ -354,8 +458,17 @@ class ElevenLabsTTSClient:
                 if send_task is not None and send_task in done:
                     send_error = send_task.exception()
                     if send_error is not None:
-                        if isinstance(send_error, TTSError):
+                        if isinstance(send_error, (_StaleSocket, TTSError)):
                             raise send_error
+                        if isinstance(send_error, ConnectionClosed):
+                            detail = (
+                                f"connection_closed: {_ascii(send_error)}"
+                            )
+                            if first_audio:
+                                raise _RetryableTTSFailure(
+                                    detail
+                                ) from send_error
+                            raise TTSError(detail) from send_error
                         raise TTSError(
                             f"send_failed: {send_error}"
                         ) from send_error
@@ -366,11 +479,14 @@ class ElevenLabsTTSClient:
                 try:
                     raw = recv_task.result()
                 except ConnectionClosed as exc:
-                    if flush_sent.is_set():
-                        # The flush frame was already sent, so a plain close
-                        # is the normal end of the turn, not a failure.
+                    # A close after the flush is normal only once audio was
+                    # delivered; a pre-audio drop retries on a fresh socket.
+                    if flush_sent.is_set() and not first_audio:
                         return
-                    raise TTSError(f"connection_closed: {exc}") from exc
+                    detail = f"connection_closed: {_ascii(exc)}"
+                    if first_audio:
+                        raise _RetryableTTSFailure(detail) from exc
+                    raise TTSError(detail) from exc
                 recv_task = asyncio.create_task(ws.recv())
 
                 kind, payload = parse_elevenlabs_message(raw)
@@ -382,6 +498,8 @@ class ElevenLabsTTSClient:
                     return
                 elif kind == "error":
                     detail = _ascii(payload)
+                    if "input_timeout_exceeded" in detail.lower():
+                        raise _RetryableTTSFailure(detail)
                     logger.error("elevenlabs_ws_error %s", detail)
                     raise TTSError(detail)
         finally:
@@ -393,6 +511,65 @@ class ElevenLabsTTSClient:
                 with suppress(asyncio.CancelledError, Exception):
                     await task
             await self._close_ws(ws)
+
+    async def synthesize_stream(
+        self, text_chunks: AsyncIterator[str]
+    ) -> AsyncIterator[bytes]:
+        if self._closed:
+            raise TTSError("client_closed")
+
+        reader = _ReplayableTextStream(text_chunks)
+        reconnects_used = 0
+        proactive_reconnects = 0
+        start_index = 0
+        yielded_audio = False
+        try:
+            while True:
+                try:
+                    ws = await self._acquire_socket()
+                except TTSError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - boundary
+                    raise TTSError(f"connect_failed: {exc}") from exc
+                self._schedule_warm()
+
+                inner = self._stream_once(ws, reader, start_index)
+                try:
+                    try:
+                        async for pcm in inner:
+                            yielded_audio = True
+                            yield pcm
+                        return
+                    except _StaleSocket as stale:
+                        proactive_reconnects += 1
+                        if proactive_reconnects > 2:
+                            raise TTSError("stale_socket") from stale
+                        logger.info("elevenlabs_ws_idle_reconnect")
+                        # Before any audio, replay the buffered text on the
+                        # fresh socket; after audio, continue with what is left.
+                        start_index = (
+                            stale.next_index if yielded_audio else 0
+                        )
+                        continue
+                    except _RetryableTTSFailure as exc:
+                        if not yielded_audio and reconnects_used < 1:
+                            reconnects_used += 1
+                            logger.warning(
+                                "elevenlabs_ws_reconnect reason=%s",
+                                _ascii(str(exc))[:120],
+                            )
+                            start_index = 0
+                            continue
+                        logger.error(
+                            "elevenlabs_ws_error %s",
+                            _ascii(str(exc))[:200],
+                        )
+                        raise TTSError(str(exc)) from exc
+                finally:
+                    with suppress(asyncio.CancelledError, Exception):
+                        await inner.aclose()
+        finally:
+            await reader.aclose()
 
     async def aclose(self) -> None:
         if self._closed:

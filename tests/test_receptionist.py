@@ -1,12 +1,15 @@
 import json
 import logging
 from datetime import date, datetime, time, timezone
+from zoneinfo import ZoneInfo
 
 import httpx
+import pytest
 
 from app.booking.clinic_bot_store import ClinicBotStore
 from app.booking.models import BookingRequest
 from app.brain.llm import (
+    GroqLLMClient,
     LLMRateLimited,
     LLMTextDelta,
     LLMToolCall,
@@ -25,6 +28,7 @@ from app.brain.receptionist import (
 )
 from app.brain.prompts import build_system_prompt
 from app.brain.tools import ToolExecutor
+from app.clock import FixedClock
 from app.speech.tts_normalizer import normalize_for_tts
 
 
@@ -236,8 +240,8 @@ async def test_book_appointment_logs_tool_slot_without_pii(
         if record.name == "app.brain.receptionist"
         and record.getMessage().startswith("book_appointment_")
     ]
-    assert "book_appointment_invoked tool_slot=16:00" in lines
-    assert "book_appointment_confirmed tool_slot=16:00" in lines
+    assert "book_appointment_invoked tool_slot=16:00 tool_date=2026-11-25" in lines
+    assert "book_appointment_confirmed tool_slot=16:00 tool_date=2026-11-25" in lines
     assert all(line.isascii() for line in lines)
     assert all(
         "Rahul" not in line and "9876543210" not in line for line in lines
@@ -673,3 +677,317 @@ async def test_callback_does_not_set_new_booking_created(
     assert len(memory_store.callbacks) == 1
     assert state.callback_logged is True
     assert state.new_booking_created is False
+
+
+# ---- availability cache / speculative date guard -------------------------
+
+
+def _dec17_clock():
+    return FixedClock(
+        datetime(2026, 12, 17, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+    )
+
+
+def _availability_store(calls, slot_map):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/internal/availability"):
+            requested = request.url.params.get("date", "")
+            calls.append(requested)
+            slots = slot_map.get(requested, [])
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "clinic_open": True,
+                    "date": requested,
+                    "slots": [{"time": item} for item in slots],
+                },
+            )
+        return httpx.Response(404, json={"ok": False, "error": "not_found"})
+
+    return ClinicBotStore(
+        base_url="https://clinic-bot.test",
+        internal_api_key="test-key",
+        transport=httpx.MockTransport(handler),
+    )
+
+
+def _brain_with_availability_store(cfg, clock, store, script, session_id):
+    llm = ScriptedLLMClient(script)
+    tools = ToolExecutor(store, cfg, clock, session_id)
+    brain = ReceptionistBrain(llm, tools, cfg, clock, store=store)
+    return brain, llm, tools
+
+
+async def test_check_availability_same_date_service_is_cached(cfg):
+    clock = _dec17_clock()
+    calls: list[str] = []
+    store = _availability_store(
+        calls, {"2026-12-18": ["09:00", "10:00"]}
+    )
+    first = LLMToolCall(
+        id="call_c1",
+        name="check_availability",
+        arguments_json='{"date":"2026-12-18","doctor_name":null}',
+    )
+    second = LLMToolCall(
+        id="call_c2",
+        name="check_availability",
+        arguments_json='{"date":"2026-12-18","doctor_name":null}',
+    )
+    brain, _llm, _tools = _brain_with_availability_store(
+        cfg,
+        clock,
+        store,
+        [
+            [first],
+            [LLMTextDelta("ശരി.")],
+            [second],
+            [LLMTextDelta("ശരി.")],
+        ],
+        "sess_cache",
+    )
+    state = ConversationState(session_id="sess_cache")
+    brain.start(state)
+
+    first_events = await collect(brain, state, "നാളെ ഫ്രീ ഉണ്ടോ?")
+    first_finished = [
+        event
+        for event in first_events
+        if isinstance(event, BrainToolFinished)
+    ][0]
+    assert first_finished.result["ok"] is True
+    assert "already_checked" not in first_finished.result
+
+    second_events = await collect(brain, state, "ശരി")
+    second_finished = [
+        event
+        for event in second_events
+        if isinstance(event, BrainToolFinished)
+    ][0]
+    assert second_finished.result["ok"] is True
+    assert second_finished.result["already_checked"] is True
+    assert second_finished.result["date"] == "2026-12-18"
+    assert calls == ["2026-12-18"]
+    assert state.offered_dates == ["2026-12-18"]
+    assert state.active_date == "2026-12-18"
+    await store.aclose()
+
+
+@pytest.mark.parametrize("transcript", ["നാളെ 9 മണി മതി", "ശരി"])
+async def test_unprompted_other_date_check_is_blocked(
+    cfg, caplog, transcript
+):
+    clock = _dec17_clock()
+    calls: list[str] = []
+    store = _availability_store(
+        calls,
+        {
+            "2026-12-18": ["09:00", "10:00"],
+            "2026-12-19": ["09:00", "10:00"],
+        },
+    )
+    first = LLMToolCall(
+        id="call_g1",
+        name="check_availability",
+        arguments_json='{"date":"2026-12-18","doctor_name":null}',
+    )
+    second = LLMToolCall(
+        id="call_g2",
+        name="check_availability",
+        arguments_json='{"date":"2026-12-19","doctor_name":null}',
+    )
+    brain, _llm, _tools = _brain_with_availability_store(
+        cfg,
+        clock,
+        store,
+        [
+            [first],
+            [LLMTextDelta("ശരി.")],
+            [second],
+            [LLMTextDelta("ശരി.")],
+        ],
+        "sess_guard",
+    )
+    state = ConversationState(session_id="sess_guard")
+    brain.start(state)
+
+    await collect(brain, state, "നാളെ ഫ്രീ ഉണ്ടോ?")
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="app.brain.receptionist"):
+        events = await collect(brain, state, transcript)
+
+    finished = [
+        event for event in events if isinstance(event, BrainToolFinished)
+    ]
+    assert finished[0].result == {
+        "ok": True,
+        "blocked_reason": "caller_did_not_request_new_date",
+        "active_date": "2026-12-18",
+        "instruction": (
+            "Continue booking on active_date without mentioning other dates."
+        ),
+    }
+    assert calls == ["2026-12-18"]
+    lines = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "app.brain.receptionist"
+    ]
+    assert (
+        "availability_blocked requested_date=2026-12-19 "
+        "active_date=2026-12-18"
+    ) in lines
+    assert all(line.isascii() for line in lines)
+    tool_messages = [m for m in state.messages if m["role"] == "tool"]
+    assert (
+        json.loads(tool_messages[-1]["content"])["blocked_reason"]
+        == "caller_did_not_request_new_date"
+    )
+    await store.aclose()
+
+
+@pytest.mark.parametrize(
+    "transcript",
+    [
+        "മറ്റന്നാൾ 9 മണി മതി",
+        "2026-12-19 9 മണി മതി",
+        "next day 9 മണി മതി",
+    ],
+)
+async def test_caller_requested_other_date_check_is_allowed(
+    cfg, transcript
+):
+    clock = _dec17_clock()
+    calls: list[str] = []
+    store = _availability_store(
+        calls,
+        {
+            "2026-12-18": ["09:00", "10:00"],
+            "2026-12-19": ["09:00", "10:00"],
+        },
+    )
+    first = LLMToolCall(
+        id="call_a1",
+        name="check_availability",
+        arguments_json='{"date":"2026-12-18","doctor_name":null}',
+    )
+    second = LLMToolCall(
+        id="call_a2",
+        name="check_availability",
+        arguments_json='{"date":"2026-12-19","doctor_name":null}',
+    )
+    brain, _llm, _tools = _brain_with_availability_store(
+        cfg,
+        clock,
+        store,
+        [
+            [first],
+            [LLMTextDelta("ശരി.")],
+            [second],
+            [LLMTextDelta("ശരി.")],
+        ],
+        "sess_allowed",
+    )
+    state = ConversationState(session_id="sess_allowed")
+    brain.start(state)
+
+    await collect(brain, state, "നാളെ ഫ്രീ ഉണ്ടോ?")
+    events = await collect(brain, state, transcript)
+
+    finished = [
+        event for event in events if isinstance(event, BrainToolFinished)
+    ]
+    assert finished[0].result["ok"] is True
+    assert finished[0].result["date"] == "2026-12-19"
+    assert "blocked_reason" not in finished[0].result
+    assert calls == ["2026-12-18", "2026-12-19"]
+    await store.aclose()
+
+
+async def test_other_date_allowed_after_latest_checked_date_has_no_slots(
+    cfg,
+):
+    clock = _dec17_clock()
+    calls: list[str] = []
+    store = _availability_store(calls, {"2026-12-19": ["09:00", "10:00"]})
+    closed = LLMToolCall(
+        id="call_z1",
+        name="check_availability",
+        arguments_json='{"date":"2026-12-20","doctor_name":null}',
+    )
+    next_day = LLMToolCall(
+        id="call_z2",
+        name="check_availability",
+        arguments_json='{"date":"2026-12-19","doctor_name":null}',
+    )
+    brain, _llm, _tools = _brain_with_availability_store(
+        cfg,
+        clock,
+        store,
+        [
+            [closed],
+            [LLMTextDelta("ശരി.")],
+            [next_day],
+            [LLMTextDelta("ശരി.")],
+        ],
+        "sess_no_slots",
+    )
+    state = ConversationState(session_id="sess_no_slots")
+    brain.start(state)
+
+    first_events = await collect(brain, state, "ഞായറാഴ്ച ഫ്രീ ഉണ്ടോ?")
+    first_finished = [
+        event
+        for event in first_events
+        if isinstance(event, BrainToolFinished)
+    ][0]
+    assert first_finished.result["total_free"] == 0
+    assert state.offered_dates == []
+
+    second_events = await collect(brain, state, "ശരി")
+    second_finished = [
+        event
+        for event in second_events
+        if isinstance(event, BrainToolFinished)
+    ][0]
+    assert second_finished.result["ok"] is True
+    assert second_finished.result["date"] == "2026-12-19"
+    assert calls == ["2026-12-20", "2026-12-19"]
+    assert state.offered_dates == ["2026-12-19"]
+    await store.aclose()
+
+
+def test_sarvam_payload_uses_low_temperature_and_no_parallel_tool_calls(
+    settings_memory,
+):
+    client = GroqLLMClient(settings_memory)
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "check_availability",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        }
+    ]
+    kwargs = client._build_kwargs(
+        client._primary,
+        [{"role": "user", "content": "ഹലോ"}],
+        tools,
+    )
+
+    assert kwargs["temperature"] == 0.1
+    assert "top_p" not in kwargs
+    assert kwargs["parallel_tool_calls"] is False
+
+
+def test_prompt_forbids_proactive_future_date_checks(cfg, fixed_clock):
+    prompt = build_system_prompt(cfg, fixed_clock.now())
+
+    assert (
+        "Never check future dates proactively while the requested date has "
+        "open slots."
+    ) in prompt
+    assert "Only check another day if the current day is full or closed" in prompt
+    assert "use the next open day" not in prompt
