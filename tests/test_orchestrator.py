@@ -1218,7 +1218,7 @@ async def test_booking_tool_result_hides_booking_id(
                 "phone_number": "9876543210",
                 "date": "2026-11-25",
                 "time_slot": "10:30",
-                "doctor_name": "anil",
+                "doctor_name": "meera",
                 "reason": "fever",
             }
         ),

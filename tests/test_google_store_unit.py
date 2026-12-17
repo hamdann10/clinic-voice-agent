@@ -65,7 +65,7 @@ def _request(**overrides) -> BookingRequest:
         phone_number="9876543210",
         date=date(2026, 11, 25),
         start=time(10, 30),
-        doctor_id="dr_anil",
+        doctor_id="dr_meera_nair",
         reason="fever",
         session_id="sess123",
     )
@@ -86,12 +86,12 @@ def _store(tmp_path, cfg, clock, calendar, sheets) -> GoogleBookingStore:
 async def test_freebusy_body_uses_calendar_id_and_timezone(
     cfg, fixed_clock, tmp_path
 ):
-    doctor = cfg.resolve_doctor("dr_anil")
+    doctor = cfg.resolve_doctor("dr_meera_nair")
     calendar = _calendar(doctor)
     store = _store(tmp_path, cfg, fixed_clock, calendar, _sheets())
 
     await store.get_availability(
-        AvailabilityQuery(date=date(2026, 11, 25), doctor_id="dr_anil")
+        AvailabilityQuery(date=date(2026, 11, 25), doctor_id="dr_meera_nair")
     )
 
     _, kwargs = calendar.freebusy.return_value.query.call_args
@@ -101,7 +101,7 @@ async def test_freebusy_body_uses_calendar_id_and_timezone(
 
 
 async def test_busy_freebusy_raises_slot_unavailable(cfg, fixed_clock, tmp_path):
-    doctor = cfg.resolve_doctor("dr_anil")
+    doctor = cfg.resolve_doctor("dr_meera_nair")
     busy = [
         {
             "start": "2026-11-25T10:30:00+05:30",
@@ -118,7 +118,7 @@ async def test_busy_freebusy_raises_slot_unavailable(cfg, fixed_clock, tmp_path)
 
 
 async def test_idempotency_hit_returns_existing(cfg, fixed_clock, tmp_path):
-    doctor = cfg.resolve_doctor("dr_anil")
+    doctor = cfg.resolve_doctor("dr_meera_nair")
     calendar = _calendar(
         doctor, items=[{"id": "evt_existing", "status": "confirmed"}]
     )
@@ -134,7 +134,7 @@ async def test_idempotency_hit_returns_existing(cfg, fixed_clock, tmp_path):
 async def test_insert_body_has_booking_key_and_no_attendees(
     cfg, fixed_clock, tmp_path
 ):
-    doctor = cfg.resolve_doctor("dr_anil")
+    doctor = cfg.resolve_doctor("dr_meera_nair")
     calendar = _calendar(doctor)
     store = _store(tmp_path, cfg, fixed_clock, calendar, _sheets())
 
@@ -157,7 +157,7 @@ async def test_sheets_5xx_logs_and_keeps_booking(
 
     monkeypatch.setattr(asyncio, "sleep", _no_sleep)
 
-    doctor = cfg.resolve_doctor("dr_anil")
+    doctor = cfg.resolve_doctor("dr_meera_nair")
     calendar = _calendar(doctor)
     sheets = _sheets()
     (
@@ -183,7 +183,7 @@ async def test_calendar_5xx_retries_then_store_unavailable(
 
     monkeypatch.setattr(asyncio, "sleep", _no_sleep)
 
-    doctor = cfg.resolve_doctor("dr_anil")
+    doctor = cfg.resolve_doctor("dr_meera_nair")
     calendar = _calendar(doctor)
     execute = calendar.freebusy.return_value.query.return_value.execute
     execute.side_effect = [_http_error(503) for _ in range(3)]
@@ -191,7 +191,7 @@ async def test_calendar_5xx_retries_then_store_unavailable(
 
     with pytest.raises(StoreUnavailableError):
         await store.get_availability(
-            AvailabilityQuery(date=date(2026, 11, 25), doctor_id="dr_anil")
+            AvailabilityQuery(date=date(2026, 11, 25), doctor_id="dr_meera_nair")
         )
 
     assert execute.call_count == 3
@@ -205,7 +205,7 @@ async def test_callback_failure_logs_kind_callback(
 
     monkeypatch.setattr(asyncio, "sleep", _no_sleep)
 
-    doctor = cfg.resolve_doctor("dr_anil")
+    doctor = cfg.resolve_doctor("dr_meera_nair")
     sheets = _sheets()
     (
         sheets.spreadsheets.return_value.values.return_value.append.return_value

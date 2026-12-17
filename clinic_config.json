@@ -32,28 +32,41 @@
   "holidays": ["2026-12-25"],
   "doctors": [
     {
-      "id": "dr_anil",
-      "display_name": "Dr. Anil Kumar",
-      "display_name_ml": "ഡോക്ടർ അനിൽ കുമാർ",
-      "specialty": "Dermatologist",
-      "specialty_ml": "ഡെർമറ്റോളജിസ്റ്റ്",
-      "aliases": ["anil", "anil kumar", "അനിൽ", "അനിൽ കുമാർ", "skin", "skin doctor", "dermatologist", "ചർമ്മം"],
-      "calendar_id": "50c356038a0dd3159e06ea1b428bf023d7252c9e5df07647d20438709fceaed8@group.calendar.google.com",
+      "id": "dr_meera_nair",
+      "display_name": "Dr. Meera Nair",
+      "display_name_ml": "ഡോക്ടർ മീര നായർ",
+      "specialty": "Chief Dermatologist (Skin, Acne & Anti-Aging)",
+      "specialty_ml": "ചീഫ് ഡെർമറ്റോളജിസ്റ്റ്",
+      "aliases": ["meera", "meera nair", "മീര", "മീര നായർ", "ഡോക്ടർ മീര നായർ", "skin", "acne", "anti-aging", "anti aging", "skin doctor", "dermatologist", "ചർമ്മം"],
+      "calendar_id": "",
       "working_hours": null
     },
     {
-      "id": "dr_lakshmi",
-      "display_name": "Dr. Lakshmi Nair",
-      "display_name_ml": "ഡോക്ടർ ലക്ഷ്മി നായർ",
-      "specialty": "Dermatologist",
-      "specialty_ml": "ഡെർമറ്റോളജിസ്റ്റ്",
-      "aliases": ["lakshmi", "lakshmi nair", "ലക്ഷ്മി", "skin", "acne", "laser", "dermatologist"],
-      "calendar_id": "50c356038a0dd3159e06ea1b428bf023d7252c9e5df07647d20438709fceaed8@group.calendar.google.com",
-      "working_hours": { "mon": [["10:00", "13:00"]], "wed": [["10:00", "13:00"]], "fri": [["16:00", "19:00"]] }
+      "id": "dr_arjun_menon",
+      "display_name": "Dr. Arjun Menon",
+      "display_name_ml": "ഡോക്ടർ അർജുൻ മേനോൻ",
+      "specialty": "Consultant Dermatologist (Laser & Scar Revision)",
+      "specialty_ml": "കൺസൾട്ടന്റ് ഡെർമറ്റോളജിസ്റ്റ്",
+      "aliases": ["arjun", "arjun menon", "അർജുൻ", "അർജുൻ മേനോൻ", "ഡോക്ടർ അർജുൻ മേനോൻ", "laser", "scar", "scars", "scar revision"],
+      "calendar_id": "",
+      "working_hours": null
+    },
+    {
+      "id": "dr_priya_varma",
+      "display_name": "Dr. Priya Varma",
+      "display_name_ml": "ഡോക്ടർ പ്രിയ വർമ",
+      "specialty": "Trichologist & Dermatologist (Hair, Scalp & Pigmentation)",
+      "specialty_ml": "ട്രൈക്കോളജിസ്റ്റ് & ഡെർമറ്റോളജിസ്റ്റ്",
+      "aliases": ["priya", "priya varma", "പ്രിയ", "പ്രിയ വർമ", "പ്രിയ വർമ്മ", "ഡോക്ടർ പ്രിയ വർമ", "hair", "scalp", "pigmentation", "trichologist"],
+      "calendar_id": "",
+      "working_hours": null
     }
   ],
   "keyterms": [
     "Dero Skin Clinic",
+    "Dr. Meera Nair",
+    "Dr. Arjun Menon",
+    "Dr. Priya Varma",
     "Edappally",
     "Kochi",
     "മറ്റന്നാൾ",

@@ -57,7 +57,7 @@ async def seed_booking(
             phone_number=phone,
             date=date(2026, 11, 25),
             start=start,
-            doctor_id="dr_anil",
+            doctor_id="dr_meera_nair",
             reason="fever",
             session_id="seed",
         )
@@ -75,15 +75,16 @@ def test_system_prompt_collects_name_without_speaking_it(cfg, fixed_clock):
     assert "book_appointment.patient_name" in prompt
     assert "log_callback_request notes" in prompt
     assert (
-        "നാളെ ഉച്ചയ്ക്ക് 2 മണിക്ക് Skin Consultation ബുക്ക് ചെയ്യട്ടെ? "
-        "വിളിച്ച നമ്പറിൽ തന്നെയാണോ?"
+        "നാളെ ഉച്ചയ്ക്ക് 2 മണിക്ക് Dr. Meera Nair-നെ Skin Consultation "
+        "ബുക്ക് ചെയ്യട്ടെ? വിളിച്ച നമ്പറിൽ തന്നെയാണോ?"
     ) in prompt
     assert (
         "Phone just collected? Ask once: നാളെ ഉച്ചയ്ക്ക് 2 മണിക്ക് "
-        "Skin Consultation ബുക്ക് ചെയ്യട്ടെ?\n"
+        "Dr. Meera Nair-നെ Skin Consultation ബുക്ക് ചെയ്യട്ടെ?\n"
     ) in prompt
     assert (
-        "ശരി, നാളെ ഉച്ചയ്ക്ക് 2 മണിക്ക് ബുക്ക് ചെയ്തിട്ടുണ്ട്. "
+        "ശരി, നാളെ ഉച്ചയ്ക്ക് 2 മണിക്ക് Dr. Meera Nair-നെ Skin "
+        "Consultation ബുക്ക് ചെയ്തിട്ടുണ്ട്. "
         "വിവരങ്ങൾ വാട്സ്ആപ്പിൽ അയച്ചിട്ടുണ്ട്."
     ) in prompt
     assert (
@@ -92,6 +93,23 @@ def test_system_prompt_collects_name_without_speaking_it(cfg, fixed_clock):
     ) in prompt
     assert "[Name]" not in prompt
     assert "quick buttons" not in prompt
+
+
+def test_system_prompt_asks_doctor_first_and_lists_active_roster(cfg, fixed_clock):
+    prompt = build_system_prompt(cfg, fixed_clock.now())
+
+    assert "DOCTOR-FIRST BOOKING FLOW" in prompt
+    assert "ASK THE DOCTOR FIRST" in prompt
+    assert "confirm that choice aloud" in prompt
+    for doctor in cfg.doctors:
+        assert doctor.display_name in prompt
+        assert doctor.specialty in prompt
+    assert "Hair, scalp, or pigmentation: Dr. Priya Varma" in prompt
+    assert "Laser or scars: Dr. Arjun Menon" in prompt
+    assert (
+        "General skin, acne, anti-aging, HydraFacial, or no clear match: "
+        "Dr. Meera Nair"
+    ) in prompt
 
 
 def test_caller_phone_context_keeps_number_confirmation():
@@ -256,7 +274,7 @@ async def test_claim_guard_allows_after_booking(cfg, fixed_clock, memory_store):
                 "phone_number": "9876543210",
                 "date": "2026-11-25",
                 "time_slot": "10:30",
-                "doctor_name": "anil",
+                "doctor_name": "meera",
                 "reason": "fever",
             }
         ),

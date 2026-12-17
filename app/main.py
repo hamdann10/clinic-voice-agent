@@ -26,6 +26,7 @@ from app.config import (
     IntegrationSettings,
     load_clinic_config,
 )
+from app.doctors import merge_doctor_roster
 from app.pipeline.metrics import MetricsSink
 from app.pipeline.orchestrator import VoiceSession
 from app.settings import Settings, get_settings
@@ -147,6 +148,27 @@ def _build_store(settings: Settings, cfg: ClinicConfig):
     )
 
 
+async def _apply_remote_roster(store: Any, cfg: ClinicConfig) -> ClinicConfig:
+    """Use the active clinic-bot roster when available, else the config rows."""
+    fetcher = getattr(store, "fetch_doctors", None)
+    if not callable(fetcher):
+        return cfg
+    try:
+        entries = await fetcher()
+    except Exception as exc:  # noqa: BLE001 - startup must use the fallback
+        logger.warning("doctor_roster_fetch_failed error=%s", type(exc).__name__)
+        return cfg
+    updated = merge_doctor_roster(cfg, entries)
+    if updated is None:
+        logger.info("doctor_roster_using_config count=%s", len(cfg.doctors))
+        return cfg
+    setter = getattr(store, "set_config", None)
+    if callable(setter):
+        setter(updated)
+    logger.info("doctor_roster_loaded count=%s", len(updated.doctors))
+    return updated
+
+
 def _new_session(
     state: Any, transport: Any, session_id: str
 ) -> VoiceSession:
@@ -235,7 +257,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> Any:
         # Milestone 4: load the filler bank + shared single-writer store.
-        app.state.store = _build_store(settings, cfg)
+        store = _build_store(settings, cfg)
+        app.state.store = store
+        app.state.cfg = await _apply_remote_roster(store, cfg)
         app.state.fillers = FillerBank(STATIC_AUDIO_DIR, BROWSER_OUTPUT)
         app.state.fillers.load([filler.id for filler in cfg.fillers])
         for filler_id in CHECKING_FILLER_IDS:

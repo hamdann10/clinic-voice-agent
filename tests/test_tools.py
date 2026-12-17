@@ -13,7 +13,7 @@ def book_args(**overrides):
         "phone_number": "9876543210",
         "date": "2026-11-25",
         "time_slot": "10:30",
-        "doctor_name": "anil",
+        "doctor_name": "meera",
         "reason": "fever",
     }
     data.update(overrides)
@@ -80,20 +80,21 @@ async def test_check_availability_unavailable_time_returns_closest_two(
     assert [slot["time"] for slot in result["slots"]] == ["12:45", "12:30"]
 
 
-async def test_check_availability_lakshmi_only(memory_store, cfg, fixed_clock):
+async def test_check_availability_priya_only(memory_store, cfg, fixed_clock):
     executor = make_executor(memory_store, cfg, fixed_clock)
-    lakshmi = cfg.resolve_doctor("lakshmi")
+    priya = cfg.resolve_doctor("പ്രിയ")
 
     result = await executor.execute(
         "check_availability",
-        json.dumps({"date": "2026-11-25", "doctor_name": "ലക്ഷ്മി"}),
+        json.dumps({"date": "2026-11-25", "doctor_name": "പ്രിയ"}),
     )
 
     assert result["ok"] is True
     assert result["slots"]
-    assert all(slot["doctor"] == lakshmi.display_name for slot in result["slots"])
+    assert result["doctor"] == priya.display_name
+    assert all(slot["doctor"] == priya.display_name for slot in result["slots"])
     assert all(
-        slot["doctor_ml"] == lakshmi.display_name_ml for slot in result["slots"]
+        slot["doctor_ml"] == priya.display_name_ml for slot in result["slots"]
     )
 
 
@@ -124,7 +125,7 @@ async def test_check_availability_past_date(memory_store, cfg, fixed_clock):
 
 async def test_book_appointment_success(memory_store, cfg, fixed_clock):
     executor = make_executor(memory_store, cfg, fixed_clock)
-    anil = cfg.resolve_doctor("anil")
+    meera = cfg.resolve_doctor("meera")
 
     result = await executor.execute(
         "book_appointment", json.dumps(book_args())
@@ -134,9 +135,63 @@ async def test_book_appointment_success(memory_store, cfg, fixed_clock):
     assert result["already_existed"] is False
     assert result["time"] == "10:30"
     assert result["date"] == "2026-11-25"
-    assert result["doctor_ml"] == anil.display_name_ml
+    assert result["doctor"] == "Dr. Meera Nair"
+    assert result["doctor_ml"] == meera.display_name_ml
     assert result["booking_id"] in executor.successful_booking_ids
     assert len(memory_store.bookings) == 1
+
+
+async def test_book_appointment_sends_canonical_doctor_to_store(
+    cfg, fixed_clock
+):
+    class CapturingStore:
+        def __init__(self) -> None:
+            self.kwargs = None
+
+        async def book_appointment(self, **kwargs):
+            self.kwargs = kwargs
+            return {
+                "ok": True,
+                "booked": True,
+                "booking_id": "B-canonical",
+                "doctor": kwargs["doctor"],
+                "service": kwargs["service"],
+                "date": kwargs["date"],
+                "start_time": kwargs["start_time"],
+            }
+
+    store = CapturingStore()
+    executor = ToolExecutor(store, cfg, fixed_clock, "sess_canonical")
+
+    result = await executor.execute(
+        "book_appointment",
+        json.dumps(book_args(doctor_name="priya")),
+    )
+
+    assert result["ok"] is True
+    assert result["doctor"] == "Dr. Priya Varma"
+    assert store.kwargs["doctor"] == "Dr. Priya Varma"
+
+
+async def test_check_availability_any_doctor_uses_service_match(
+    memory_store, cfg, fixed_clock
+):
+    executor = make_executor(memory_store, cfg, fixed_clock)
+
+    result = await executor.execute(
+        "check_availability",
+        json.dumps(
+            {
+                "date": "2026-11-25",
+                "doctor_name": None,
+                "service": "Hair & Scalp Consultation",
+            }
+        ),
+    )
+
+    assert result["ok"] is True
+    assert result["doctor"] == "Dr. Priya Varma"
+    assert all(slot["doctor"] == "Dr. Priya Varma" for slot in result["slots"])
 
 
 async def test_book_appointment_retry_is_idempotent(

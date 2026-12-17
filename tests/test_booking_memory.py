@@ -16,7 +16,7 @@ def make_request(**overrides) -> BookingRequest:
         phone_number="9876543210",
         date=date(2026, 11, 25),
         start=time(10, 30),
-        doctor_id="dr_anil",
+        doctor_id="dr_meera_nair",
         reason="fever",
         session_id="sess123",
     )
@@ -30,7 +30,7 @@ async def test_book_success(memory_store):
 
     assert result.booking_id == req.booking_key()
     assert result.already_existed is False
-    assert result.doctor_id == "dr_anil"
+    assert result.doctor_id == "dr_meera_nair"
     assert result.start == time(10, 30)
     assert result.end == time(10, 45)
     assert req.booking_key() in memory_store.bookings
@@ -79,7 +79,7 @@ async def test_off_grid_time_rejected(memory_store):
 
 async def test_get_availability_lists_slots(memory_store):
     result = await memory_store.get_availability(
-        AvailabilityQuery(date=date(2026, 11, 25), doctor_id="dr_anil")
+        AvailabilityQuery(date=date(2026, 11, 25), doctor_id="dr_meera_nair")
     )
     assert len(result.slots) == 36
     assert result.reason_if_empty is None

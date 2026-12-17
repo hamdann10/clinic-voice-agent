@@ -184,7 +184,7 @@ async def test_check_availability_preserves_display_time_objects():
                 "clinic_open": True,
                 "slots": [
                     {"time": "11:30", "display_time": "11:30 AM"},
-                    {"start_time": "16:00", "doctor": "Dr. Anil"},
+                    {"start_time": "16:00", "doctor": "Dr. Meera Nair"},
                 ],
             },
         )
@@ -194,7 +194,7 @@ async def test_check_availability_preserves_display_time_objects():
 
     assert result["slots"][0]["display_time"] == "11:30 AM"
     assert result["slots"][1]["display_time"] == "4:00 PM"
-    assert result["slots"][1]["doctor"] == "Dr. Anil"
+    assert result["slots"][1]["doctor"] == "Dr. Meera Nair"
     await store.aclose()
 
 
@@ -278,10 +278,12 @@ async def test_book_appointment_posts_payload_and_returns_display_time():
         date="2026-11-25",
         start_time="16:00",
         notes="fever",
+        doctor="Dr. Meera Nair",
     )
 
     assert result["ok"] is True
     assert result["booking_id"] == "DERO-2002"
+    assert result["doctor"] == "Dr. Meera Nair"
     assert result["display_time"] == "4:00 PM"
     assert captured["method"] == "POST"
     assert captured["path"] == "/internal/voice-booking"
@@ -293,8 +295,28 @@ async def test_book_appointment_posts_payload_and_returns_display_time():
         "service": "Skin",
         "date": "2026-11-25",
         "start_time": "16:00",
+        "doctor": "Dr. Meera Nair",
         "notes": "fever",
     }
+    await store.aclose()
+
+
+async def test_book_appointment_requires_doctor_before_posting():
+    captured: dict = {}
+    store = make_store(json_handler(captured, {"ok": True, "booking_id": "B1"}))
+
+    result = await store.book_appointment(
+        phone="9876543210",
+        patient_name="Rahul",
+        service="Skin",
+        date="2026-11-25",
+        start_time="16:00",
+        doctor="   ",
+    )
+
+    assert result["ok"] is False
+    assert result["error"] == "missing_doctor"
+    assert captured == {}
     await store.aclose()
 
 
@@ -308,10 +330,12 @@ async def test_book_appointment_normalizes_spoken_start_time():
         service="Skin",
         date="2026-11-25",
         start_time="4:00 PM",
+        doctor="Dr. Arjun Menon",
     )
 
     assert result["ok"] is True
     assert captured["payload"]["start_time"] == "16:00"
+    assert captured["payload"]["doctor"] == "Dr. Arjun Menon"
     assert result["display_time"] == "4:00 PM"
     await store.aclose()
 
@@ -327,6 +351,7 @@ async def test_book_appointment_falls_back_to_reason_for_service():
         date="2026-11-25",
         start_time="16:00",
         notes="skin allergy",
+        doctor="Dr. Meera Nair",
     )
 
     assert captured["payload"]["service"] == "skin allergy"
@@ -343,6 +368,7 @@ async def test_book_appointment_never_sends_blank_service():
         service="",
         date="2026-11-25",
         start_time="16:00",
+        doctor="Dr. Meera Nair",
     )
 
     assert captured["payload"]["service"] == DEFAULT_SERVICE
@@ -372,6 +398,7 @@ async def test_http_200_ok_false_slot_unavailable_is_failure():
         service="Skin",
         date="2026-11-25",
         start_time="16:00",
+        doctor="Dr. Meera Nair",
     )
 
     assert result["ok"] is False
@@ -627,6 +654,7 @@ async def test_http_400_fastapi_detail_is_preserved():
         service="Skin",
         date="2026-11-25",
         start_time="whenever",
+        doctor="Dr. Meera Nair",
     )
 
     assert result["ok"] is False
@@ -659,6 +687,7 @@ async def test_http_422_validation_detail_names_the_field():
         service="Skin",
         date="2026-11-25",
         start_time="16:00",
+        doctor="Dr. Meera Nair",
     )
 
     assert result["ok"] is False

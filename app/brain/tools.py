@@ -28,6 +28,7 @@ from app.booking.models import (
 )
 from app.clock import Clock
 from app.config import ClinicConfig, Doctor
+from app.doctors import recommend_doctor
 
 logger = logging.getLogger(__name__)
 
@@ -88,10 +89,11 @@ TOOL_SCHEMAS: list[dict] = [
         "function": {
             "name": "check_availability",
             "description": (
-                "Get free appointment slots for a date. "
-                "Call this before offering any time. Pass the caller's "
-                "requested time in preferred_time so a free requested time "
-                "is returned exactly."
+                "Get free appointment slots for a date and the confirmed "
+                "doctor. Call this only after the caller chooses a doctor, "
+                "before offering any time. Pass the caller's requested time "
+                "in preferred_time so a free requested time is returned "
+                "exactly."
             ),
             "parameters": {
                 "type": "object",
@@ -104,8 +106,9 @@ TOOL_SCHEMAS: list[dict] = [
                     "doctor_name": {
                         "type": ["string", "null"],
                         "description": (
-                            "Doctor name as the caller said it, "
-                            "or null for any doctor"
+                            "Confirmed active doctor name. Use the matching "
+                            "doctor when the caller has no preference; null "
+                            "only if no doctor has been discussed yet."
                         ),
                     },
                     "preferred_time": {
@@ -134,8 +137,9 @@ TOOL_SCHEMAS: list[dict] = [
         "function": {
             "name": "book_appointment",
             "description": (
-                "Book a slot. Only call after the caller confirmed name, "
-                "phone, date, time and doctor."
+                "Book a slot. Only call after the caller confirmed doctor, "
+                "name, phone, date and time. doctor_name must be an active "
+                "doctor's exact display name."
             ),
             "parameters": {
                 "type": "object",
@@ -154,7 +158,10 @@ TOOL_SCHEMAS: list[dict] = [
                             "check_availability"
                         ),
                     },
-                    "doctor_name": {"type": "string"},
+                    "doctor_name": {
+                        "type": "string",
+                        "description": "Exact active doctor display name",
+                    },
                     "service": {
                         "type": "string",
                         "enum": list(SERVICE_NAMES),
@@ -447,9 +454,7 @@ class ToolExecutor:
             data = await checker(day.isoformat(), service=service)
             if not data.get("ok"):
                 return data
-            target = doctor or (
-                self._cfg.doctors[0] if self._cfg.doctors else None
-            )
+            target = doctor or recommend_doctor(self._cfg, service=service)
             slots: list[Slot] = []
             for item in data.get("slots") or []:
                 raw_time = (
@@ -489,6 +494,8 @@ class ToolExecutor:
                 "date": day.isoformat(),
                 "weekday": day.strftime("%A"),
                 "service": service,
+                "doctor": target.display_name if target else "",
+                "doctor_ml": target.display_name_ml if target else "",
                 "slots": [self._slot_payload(slot) for slot in offered],
                 "total_free": len(slots),
                 "reason_if_empty": reason,
@@ -498,10 +505,11 @@ class ToolExecutor:
                 payload["requested_time_available"] = requested_available
             return payload
 
+        target = doctor or recommend_doctor(self._cfg, service=service)
         try:
             result = await self._store.get_availability(
                 AvailabilityQuery(
-                    date=day, doctor_id=doctor.id if doctor else None
+                    date=day, doctor_id=target.id if target else None
                 )
             )
         except BookingValidationError as exc:
@@ -516,11 +524,18 @@ class ToolExecutor:
         offered, requested_available = self._select_slots(
             result.slots, preferred
         )
+        shown_doctor = (
+            self._doctor_for(offered[0])
+            if offered
+            else target
+        )
         payload = {
             "ok": True,
             "date": result.date.isoformat(),
             "weekday": result.date.strftime("%A"),
             "service": service,
+            "doctor": shown_doctor.display_name if shown_doctor else "",
+            "doctor_ml": shown_doctor.display_name_ml if shown_doctor else "",
             "slots": [self._slot_payload(slot) for slot in offered],
             "total_free": len(result.slots),
             "reason_if_empty": result.reason_if_empty,
@@ -579,6 +594,7 @@ class ToolExecutor:
                     date=day.isoformat(),
                     start_time=start.strftime("%H:%M"),
                     notes=args.reason,
+                    doctor=doctor.display_name,
                 )
             except Exception as exc:  # noqa: BLE001 - tool boundary
                 logger.warning(
@@ -627,6 +643,7 @@ class ToolExecutor:
                 "ok": True,
                 "booked": True,
                 "booking_id": booking_id,
+                "doctor": str(data.get("doctor") or doctor.display_name),
                 "doctor_ml": doctor.display_name_ml,
                 "service": str(data.get("service") or service),
                 "date": str(data.get("date") or day.isoformat()),
@@ -680,6 +697,7 @@ class ToolExecutor:
             "ok": True,
             "booked": True,
             "booking_id": result.booking_id,
+            "doctor": doctor.display_name,
             "doctor_ml": doctor.display_name_ml,
             "service": service,
             "date": result.date.isoformat(),

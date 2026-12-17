@@ -36,14 +36,17 @@ from app.booking.models import (
     StoreUnavailableError,
 )
 from app.config import ClinicConfig, Doctor
+from app.doctors import normalize_roster_payload
 
 logger = logging.getLogger(__name__)
 
 TIMEOUT_S = 10.0
+ROSTER_TIMEOUT_S = 5.0
 CLINIC_TZ = "Asia/Kolkata"
 # clinic-bot defaults a blank service to this value; send it ourselves so the
 # payload always carries a non-empty service string.
 DEFAULT_SERVICE = "Skin Consultation"
+DOCTORS_PATH = "/internal/doctors"
 BOOKING_PATH = "/internal/voice-booking"
 CANCEL_PATH = "/internal/voice-cancel"
 RESCHEDULE_PATH = "/internal/voice-reschedule"
@@ -275,8 +278,50 @@ class ClinicBotStore(BookingStore):
     def enabled(self) -> bool:
         return bool(self._base_url and self._internal_api_key)
 
+    def set_config(self, cfg: ClinicConfig) -> None:
+        """Use an updated clinic config (for example a fetched doctor roster)."""
+        self._cfg = cfg
+
     async def aclose(self) -> None:
         await self._client.aclose()
+
+    async def fetch_doctors(self) -> list[dict[str, str]]:
+        """Fetch the active doctor roster, returning ``[]`` on any failure."""
+        if not self.enabled:
+            return []
+        try:
+            response = await self._client.get(
+                DOCTORS_PATH,
+                headers={"X-Internal-Key": self._internal_api_key},
+                timeout=ROSTER_TIMEOUT_S,
+            )
+        except (httpx.HTTPError, asyncio.TimeoutError, OSError) as exc:
+            logger.warning(
+                "clinic_bot_doctors_unavailable error=%s",
+                type(exc).__name__,
+            )
+            return []
+        except Exception as exc:  # noqa: BLE001 - startup must never crash
+            logger.warning(
+                "clinic_bot_doctors_unavailable error=%s",
+                type(exc).__name__,
+            )
+            return []
+        if response.status_code >= 400:
+            logger.warning(
+                "clinic_bot_doctors_unavailable status=%s",
+                response.status_code,
+            )
+            return []
+        try:
+            parsed = response.json()
+        except ValueError:
+            logger.warning("clinic_bot_doctors_invalid_json")
+            return []
+        doctors = normalize_roster_payload(parsed)
+        if not doctors:
+            logger.warning("clinic_bot_doctors_empty")
+        return doctors
 
     # ---- internal HTTP -------------------------------------------------
     async def _request(
@@ -517,16 +562,23 @@ class ClinicBotStore(BookingStore):
         date: str = "",
         start_time: str = "",
         notes: str = "",
+        doctor: str = "",
     ) -> dict:
         """Create a booking with the exact payload ``clinic-bot`` validates.
 
-        The body must carry ``start_time`` (not ``time``) and a non-empty
-        ``service``. A blank service falls back to ``notes``/``reason`` and then
-        to ``General Consultation``.
+        The body must carry ``start_time`` (not ``time``), a non-empty
+        ``service`` and the canonical doctor name. A blank service falls back
+        to ``notes``/``reason`` and then to ``Skin Consultation``.
         """
         normalized = normalize_indian_phone(phone)
         if not normalized:
             result = _error_payload("invalid_phone")
+            _log_outcome(BOOKING_PATH, result)
+            return result
+
+        resolved_doctor = (doctor or "").strip()
+        if not resolved_doctor:
+            result = _error_payload("missing_doctor")
             _log_outcome(BOOKING_PATH, result)
             return result
 
@@ -547,6 +599,7 @@ class ClinicBotStore(BookingStore):
             "service": resolved_service,
             "date": str(date or "").strip(),
             "start_time": resolved_time,
+            "doctor": resolved_doctor,
             "notes": (notes or "").strip(),
         }
         data = await self._request(
@@ -566,6 +619,11 @@ class ClinicBotStore(BookingStore):
                 data.get("booking_id") or data.get("id") or ""
             ),
             "calendar_event_id": str(data.get("calendar_event_id") or ""),
+            "doctor": str(
+                data.get("doctor")
+                or data.get("doctor_name")
+                or resolved_doctor
+            ),
             "service": str(data.get("service") or resolved_service),
             "date": str(data.get("date") or date),
             "start_time": stored_time,
@@ -866,6 +924,7 @@ class ClinicBotStore(BookingStore):
             date=req.date.isoformat(),
             start_time=req.start.strftime("%H:%M"),
             notes=req.reason,
+            doctor=doctor.display_name if doctor else "",
         )
         if not data.get("ok"):
             code = str(data.get("error") or "store_unavailable")
