@@ -12,9 +12,9 @@ API_KEY = "secret-key"
 
 def test_config_roster_is_dero_team(cfg):
     assert [doctor.display_name for doctor in cfg.doctors] == [
-        "Dr. Meera Nair",
-        "Dr. Arjun Menon",
-        "Dr. Priya Varma",
+        "Dr. Meera",
+        "Dr. Arjun",
+        "Dr. Priya",
     ]
     assert "Skin, Acne & Anti-Aging" in cfg.doctors[0].specialty
     assert "Laser & Scar Revision" in cfg.doctors[1].specialty
@@ -27,18 +27,18 @@ def test_config_roster_is_dero_team(cfg):
 
 def test_normalize_roster_payload_accepts_wrapped_and_bare_lists():
     doctors = [
-        {"name": "Dr. Meera Nair", "specialty": "Skin", "active": True},
-        {"name": "Dr. Arjun Menon", "specialty": "Laser"},
+        {"name": "Dr. Meera", "specialty": "Skin", "active": True},
+        {"name": "Dr. Arjun", "specialty": "Laser"},
         {"name": "Dr. Inactive", "active": False},
-        {"name": "Dr. Priya Varma", "specialty": "Hair", "status": "active"},
+        {"name": "Dr. Priya", "specialty": "Hair", "status": "active"},
     ]
 
     assert [
         item["name"] for item in normalize_roster_payload({"ok": True, "doctors": doctors})
-    ] == ["Dr. Meera Nair", "Dr. Arjun Menon", "Dr. Priya Varma"]
+    ] == ["Dr. Meera", "Dr. Arjun", "Dr. Priya"]
     assert [
         item["name"] for item in normalize_roster_payload(doctors)
-    ] == ["Dr. Meera Nair", "Dr. Arjun Menon", "Dr. Priya Varma"]
+    ] == ["Dr. Meera", "Dr. Arjun", "Dr. Priya"]
     assert normalize_roster_payload({"ok": False, "doctors": doctors}) == []
 
 
@@ -47,7 +47,7 @@ def test_merge_roster_keeps_fallback_metadata_and_adds_new_doctor(cfg):
         cfg,
         [
             {
-                "name": "Dr. Meera Nair",
+                "name": "Dr. Meera",
                 "specialty": "Chief Dermatologist (Skin, Acne & Anti-Aging)",
             },
             {
@@ -60,12 +60,12 @@ def test_merge_roster_keeps_fallback_metadata_and_adds_new_doctor(cfg):
 
     assert updated is not None
     assert [doctor.display_name for doctor in updated.doctors] == [
-        "Dr. Meera Nair",
+        "Dr. Meera",
         "Dr. Kavya Das",
     ]
     meera = updated.resolve_doctor("meera")
     assert meera.id == "dr_meera_nair"
-    assert meera.display_name_ml == "ഡോക്ടർ മീര നായർ"
+    assert meera.display_name_ml == "ഡോക്ടർ മീര"
     kavya = updated.resolve_doctor("Dr. Kavya Das")
     assert kavya.id == "dr_kavya_das"
     assert kavya.specialty == "Paediatric Dermatology"
@@ -88,9 +88,9 @@ async def test_fetch_doctors_uses_internal_key_and_filters_inactive():
         return httpx.Response(
             200,
             json=[
-                {"name": "Dr. Meera Nair", "specialty": "Skin", "active": True},
-                {"name": "Dr. Arjun Menon", "active": False},
-                {"name": "Dr. Priya Varma", "specialty": "Hair"},
+                {"name": "Dr. Meera", "specialty": "Skin", "active": True},
+                {"name": "Dr. Arjun", "active": False},
+                {"name": "Dr. Priya", "specialty": "Hair"},
             ],
         )
 
@@ -108,8 +108,8 @@ async def test_fetch_doctors_uses_internal_key_and_filters_inactive():
         "header": API_KEY,
     }
     assert [doctor["name"] for doctor in doctors] == [
-        "Dr. Meera Nair",
-        "Dr. Priya Varma",
+        "Dr. Meera",
+        "Dr. Priya",
     ]
     await store.aclose()
 
@@ -131,16 +131,16 @@ async def test_fetch_doctors_returns_empty_on_backend_error():
 @pytest.mark.parametrize(
     ("service", "concern", "expected"),
     [
-        ("Hair & Scalp Consultation", "", "Dr. Priya Varma"),
-        ("Pigmentation Care", "", "Dr. Priya Varma"),
-        ("", "hair fall and itchy scalp", "Dr. Priya Varma"),
-        ("Laser Treatment", "", "Dr. Arjun Menon"),
-        ("Acne & Scar Care", "old scar", "Dr. Arjun Menon"),
-        ("Acne & Scar Care", "", "Dr. Meera Nair"),
-        ("Skin Consultation", "", "Dr. Meera Nair"),
-        ("HydraFacial & Glow", "", "Dr. Meera Nair"),
-        ("", "acne and dull skin", "Dr. Meera Nair"),
-        ("", "", "Dr. Meera Nair"),
+        ("Hair & Scalp Consultation", "", "Dr. Priya"),
+        ("Pigmentation Care", "", "Dr. Priya"),
+        ("", "hair fall and itchy scalp", "Dr. Priya"),
+        ("Laser Treatment", "", "Dr. Arjun"),
+        ("Acne & Scar Care", "old scar", "Dr. Arjun"),
+        ("Acne & Scar Care", "", "Dr. Meera"),
+        ("Skin Consultation", "", "Dr. Meera"),
+        ("HydraFacial & Glow", "", "Dr. Meera"),
+        ("", "acne and dull skin", "Dr. Meera"),
+        ("", "", "Dr. Meera"),
     ],
 )
 def test_recommend_doctor_for_any_preference(cfg, service, concern, expected):
@@ -157,7 +157,7 @@ async def test_apply_remote_roster_updates_shared_config(cfg):
             self.cfg = cfg
 
         async def fetch_doctors(self):
-            return [{"name": "Dr. Priya Varma", "specialty": "Hair & Scalp"}]
+            return [{"name": "Dr. Priya", "specialty": "Hair & Scalp"}]
 
         def set_config(self, updated):
             self.cfg = updated
@@ -166,7 +166,7 @@ async def test_apply_remote_roster_updates_shared_config(cfg):
     updated = await _apply_remote_roster(store, cfg)
 
     assert [doctor.display_name for doctor in updated.doctors] == [
-        "Dr. Priya Varma"
+        "Dr. Priya"
     ]
     assert store.cfg is updated
 

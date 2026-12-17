@@ -75,15 +75,15 @@ def test_system_prompt_collects_name_without_speaking_it(cfg, fixed_clock):
     assert "book_appointment.patient_name" in prompt
     assert "log_callback_request notes" in prompt
     assert (
-        "നാളെ ഉച്ചയ്ക്ക് 2 മണിക്ക് Dr. Meera Nair-നെ Skin Consultation "
+        "നാളെ ഉച്ചയ്ക്ക് 2 മണിക്ക് Dr. Meera-നെ Skin Consultation "
         "ബുക്ക് ചെയ്യട്ടെ? വിളിച്ച നമ്പറിൽ തന്നെയാണോ?"
     ) in prompt
     assert (
         "Phone just collected? Ask once: നാളെ ഉച്ചയ്ക്ക് 2 മണിക്ക് "
-        "Dr. Meera Nair-നെ Skin Consultation ബുക്ക് ചെയ്യട്ടെ?\n"
+        "Dr. Meera-നെ Skin Consultation ബുക്ക് ചെയ്യട്ടെ?\n"
     ) in prompt
     assert (
-        "ശരി, നാളെ ഉച്ചയ്ക്ക് 2 മണിക്ക് Dr. Meera Nair-നെ Skin "
+        "ശരി, നാളെ ഉച്ചയ്ക്ക് 2 മണിക്ക് Dr. Meera-നെ Skin "
         "Consultation ബുക്ക് ചെയ്തിട്ടുണ്ട്. "
         "വിവരങ്ങൾ വാട്സ്ആപ്പിൽ അയച്ചിട്ടുണ്ട്."
     ) in prompt
@@ -104,11 +104,11 @@ def test_system_prompt_asks_doctor_first_and_lists_active_roster(cfg, fixed_cloc
     for doctor in cfg.doctors:
         assert doctor.display_name in prompt
         assert doctor.specialty in prompt
-    assert "Hair, scalp, or pigmentation: Dr. Priya Varma" in prompt
-    assert "Laser or scars: Dr. Arjun Menon" in prompt
+    assert "Hair, scalp, or pigmentation: Dr. Priya" in prompt
+    assert "Laser or scars: Dr. Arjun" in prompt
     assert (
         "General skin, acne, anti-aging, HydraFacial, or no clear match: "
-        "Dr. Meera Nair"
+        "Dr. Meera"
     ) in prompt
 
 

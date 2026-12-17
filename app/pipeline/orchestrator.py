@@ -30,6 +30,7 @@ from app.speech.stt_sarvam import (
     STTSpeechEnded,
     STTSpeechStarted,
 )
+from app.speech.tts_normalizer import normalize_for_tts
 from app.speech.tts_sarvam import TTSClient, TTSError
 from app.transport.base import AudioTransport, TransportClosed
 from app.transport.protocol import (
@@ -120,11 +121,16 @@ class VoiceSession:
     # TTS -- never from turn start, so a slow tool call cannot consume it.
     # Vendors may enforce a stricter internal limit (Sarvam/ElevenLabs: 8 s).
     FIRST_AUDIO_TIMEOUT_S: float = 12.0
-    # Tools whose backend write takes 5-8 s: reassure the caller immediately.
-    SLOW_WRITE_TOOLS: tuple[str, ...] = (
+    # Clinic-bot tools that may wait on the backend: reassure the caller with
+    # one short cached clip if they take longer than the debounce window.
+    MICRO_ACK_TOOLS: tuple[str, ...] = (
+        "check_availability",
         "book_appointment",
         "reschedule_appointment",
+        "cancel_appointment",
+        "request_callback",
     )
+    MICRO_ACK_DEBOUNCE_S: float = 0.25
 
     def __init__(
         self,
@@ -164,7 +170,9 @@ class VoiceSession:
         self._tts_client: TTSClient | None = None
         self._stt_failures = 0
         self._speech_end_at: float | None = None
+        self._speech_end_mono: float | None = None
         self._session_started_at: float | None = None
+        self._turn_telemetry: dict[int, dict] = {}
 
         self._stop_event = asyncio.Event()
         self._idle_since: float | None = None
@@ -258,6 +266,7 @@ class VoiceSession:
                             return
                         if isinstance(event, STTSpeechStarted):
                             self._speech_end_at = None
+                            self._speech_end_mono = None
                             await self._handle_speech_started()
                         elif isinstance(event, STTPartial):
                             await self.transport.send_event(
@@ -271,6 +280,7 @@ class VoiceSession:
                         elif isinstance(event, STTSpeechEnded):
                             # The caller stopped talking; the turn itself starts at STTFinal.
                             self._speech_end_at = time.perf_counter()
+                            self._speech_end_mono = time.monotonic()
                         elif isinstance(event, STTFinal):
                             if len(event.text.strip()) >= 2:
                                 await self.transport.send_event(
@@ -351,6 +361,9 @@ class VoiceSession:
 
     # ---- barge-in -------------------------------------------------------
     async def _handle_speech_started(self) -> None:
+        # Sarvam's server VAD (threshold/min-speech config) plus the browser
+        # echo gate filter brief noise; keep this cutoff immediate so a real
+        # barge-in never feels sluggish.
         metrics = self._current_metrics
         task = self._turn_task
         if task is not None and not task.done():
@@ -376,8 +389,26 @@ class VoiceSession:
         self._hangup_reason = "completed"
         metrics = TurnMetrics(session_id=self.session_id, turn_id=turn_id)
         metrics.t_speech_end = self._speech_end_at
+        speech_end_mono = self._speech_end_mono
         self._speech_end_at = None
+        self._speech_end_mono = None
         metrics.t_stt_final = time.perf_counter()
+        stt_final_mono = time.monotonic()
+        self._turn_telemetry[turn_id] = {
+            "turn_start": speech_end_mono
+            if speech_end_mono is not None
+            else stt_final_mono,
+            "speech_end": speech_end_mono,
+            "stt_final": stt_final_mono,
+            "llm_start": None,
+            "llm_first": None,
+            "tool_start": None,
+            "tool_ms": 0.0,
+            "tool_names": [],
+            "tts_start": None,
+            "tts_first_chunk": None,
+            "first_audio": None,
+        }
         self._current_metrics = metrics
         task = asyncio.create_task(self._run_turn(turn_id, user_text, metrics))
         task.add_done_callback(
@@ -387,11 +418,61 @@ class VoiceSession:
 
     def _write_metrics(self, metrics: TurnMetrics) -> None:
         """Write one line per turn, including turns cancelled before running."""
-        self.metrics_sink.write(metrics)
+        try:
+            self.metrics_sink.write(metrics)
+        except Exception:  # noqa: BLE001 - metrics must never break a call
+            logger.warning(
+                "metrics_write_failed session_id=%s",
+                self.session_id,
+            )
+        try:
+            self._log_turn_metrics(metrics)
+        except Exception:  # noqa: BLE001 - telemetry must never break a call
+            pass
+
+    def _log_turn_metrics(self, metrics: TurnMetrics) -> None:
+        """Emit one ASCII-only INFO metrics line with no caller content."""
+        telemetry = self._turn_telemetry.pop(metrics.turn_id, {})
+
+        def elapsed_ms(start: object, end: object) -> int:
+            if not isinstance(start, (int, float)) or not isinstance(
+                end, (int, float)
+            ):
+                return 0
+            return max(0, int(round((end - start) * 1000.0)))
+
+        # STT can deliver STTFinal without a preceding STTSpeechEnded (notably
+        # in tests/browser streams); stt_ms is 0 when that timestamp is absent.
+        stt_ms = elapsed_ms(
+            telemetry.get("speech_end"), telemetry.get("stt_final")
+        )
+        llm_ttft_ms = elapsed_ms(
+            telemetry.get("llm_start"), telemetry.get("llm_first")
+        )
+        tools = [
+            re.sub(r"[^A-Za-z0-9_]", "", str(name))
+            for name in telemetry.get("tool_names", [])
+        ]
+        tool_label = ",".join(name for name in tools if name) or "none"
+        tool_ms = max(0, int(round(float(telemetry.get("tool_ms", 0.0)))))
+        tts_ttfb_ms = elapsed_ms(
+            telemetry.get("tts_start"), telemetry.get("tts_first_chunk")
+        )
+        total_ms = elapsed_ms(
+            telemetry.get("turn_start"), telemetry.get("first_audio")
+        )
+        interrupted = "true" if metrics.interrupted else "false"
         logger.info(
-            "turn_metrics session_id=%s %s",
-            self.session_id,
-            metrics.to_json_line(),
+            "turn_metrics turn=%d stt_ms=%d llm_ttft_ms=%d tool=%s "
+            "tool_ms=%d tts_ttfb_ms=%d total_ms=%d interrupted=%s",
+            metrics.turn_id,
+            stt_ms,
+            llm_ttft_ms,
+            _ascii(tool_label),
+            tool_ms,
+            tts_ttfb_ms,
+            total_ms,
+            interrupted,
         )
 
     async def _run_turn(
@@ -400,10 +481,81 @@ class VoiceSession:
         self._current_metrics = metrics
         self._state = "thinking"
         await self.transport.send_event(ServerState(state="thinking"))
+        telemetry = self._turn_telemetry.get(turn_id)
+        if telemetry is None:
+            telemetry = {
+                "turn_start": time.monotonic(),
+                "speech_end": None,
+                "stt_final": None,
+                "llm_start": None,
+                "llm_first": None,
+                "tool_start": None,
+                "tool_ms": 0.0,
+                "tool_names": [],
+                "tts_start": None,
+                "tts_first_chunk": None,
+                "first_audio": None,
+            }
+            self._turn_telemetry[turn_id] = telemetry
         tts_queue: asyncio.Queue[str | None] = asyncio.Queue()
         tts_task: asyncio.Task | None = None
+        micro_ack_task: asyncio.Task | None = None
+        micro_ack_played = False
+        micro_ack_missing_logged = False
         tech_error_text = self.cfg.filler_text("tech_error")
         tts_buffer = ""
+
+        async def cancel_micro_ack(*, include_playing: bool = False) -> None:
+            nonlocal micro_ack_task
+            task = micro_ack_task
+            if task is None:
+                return
+            if not task.done() and (include_playing or not micro_ack_played):
+                task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                current = asyncio.current_task()
+                if current is not None and current.cancelling():
+                    raise
+            except Exception:  # noqa: BLE001 - filler is best effort
+                pass
+            if micro_ack_task is task:
+                micro_ack_task = None
+
+        async def play_micro_ack(tool_name: str) -> None:
+            nonlocal micro_ack_played, micro_ack_missing_logged
+            try:
+                await asyncio.sleep(self.MICRO_ACK_DEBOUNCE_S)
+            except asyncio.CancelledError:
+                return
+            if micro_ack_played or metrics.t_first_text_queued is not None:
+                return
+            try:
+                if tool_name == "book_appointment":
+                    clip = self.fillers.get("booking")
+                else:
+                    clip = self._next_checking_clip()
+            except KeyError:
+                if not micro_ack_missing_logged:
+                    micro_ack_missing_logged = True
+                    logger.warning(
+                        "micro_ack_missing turn_id=%d tool=%s",
+                        turn_id,
+                        _ascii(tool_name),
+                    )
+                return
+            micro_ack_played = True
+            try:
+                await self._play_pcm(turn_id, clip)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - filler is best effort
+                logger.warning(
+                    "micro_ack_failed turn_id=%d error=%s",
+                    turn_id,
+                    _ascii(type(exc).__name__),
+                )
 
         def ensure_tts_task() -> None:
             """Open the TTS stream only when real text exists.
@@ -433,6 +585,8 @@ class VoiceSession:
                 sentences.append(tts_buffer.strip())
                 tts_buffer = ""
             if sentences:
+                # Cancel any pending micro-ack before real TTS starts.
+                await cancel_micro_ack()
                 ensure_tts_task()
             for sentence in sentences:
                 if metrics.t_first_text_queued is None:
@@ -443,11 +597,14 @@ class VoiceSession:
                     await self._set_state("speaking")
                 await tts_queue.put(sentence)
 
+        telemetry["llm_start"] = time.monotonic()
         try:
             async for event in self.brain.respond(
                 self._conversation_state, user_text
             ):
                 if isinstance(event, BrainTextDelta):
+                    if telemetry["llm_first"] is None:
+                        telemetry["llm_first"] = time.monotonic()
                     if event.text == tech_error_text:
                         # SPEC §3: LLM fallback speaks the filler PCM, not TTS.
                         await self._play_pcm(
@@ -458,31 +615,32 @@ class VoiceSession:
                         metrics.t_llm_first_token = time.perf_counter()
                     await queue_text(event.text)
                 elif isinstance(event, BrainToolStarted):
+                    if telemetry["llm_first"] is None:
+                        telemetry["llm_first"] = time.monotonic()
                     # Speak any pending fragment before the hold filler.
                     await queue_text("", flush=True)
                     metrics.t_tool_start = time.perf_counter()
                     metrics.tools.append(event.name)
+                    telemetry["tool_start"] = time.monotonic()
+                    telemetry["tool_names"].append(event.name)
                     await self.transport.send_event(
                         ServerTool(name=event.name, status="started")
                     )
-                    if event.name in self.SLOW_WRITE_TOOLS:
-                        # A booking/reschedule write takes 5-8 s. Play a
-                        # micro-filler at once so the caller never sits in
-                        # silence; it queues behind any sentence already sent.
-                        clip = (
-                            self.fillers.get("booking")
-                            if event.name == "book_appointment"
-                            else self._next_checking_clip()
-                        )
-                        await self._play_pcm(turn_id, clip)
-                    elif (
-                        event.name == "check_availability"
+                    if (
+                        event.name in self.MICRO_ACK_TOOLS
                         and metrics.t_first_text_queued is None
+                        and not micro_ack_played
+                        and (micro_ack_task is None or micro_ack_task.done())
                     ):
-                        await self._play_pcm(
-                            turn_id, self._next_checking_clip()
+                        micro_ack_task = asyncio.create_task(
+                            play_micro_ack(event.name)
                         )
                 elif isinstance(event, BrainToolFinished):
+                    if telemetry["tool_start"] is not None:
+                        telemetry["tool_ms"] += max(
+                            0.0, time.monotonic() - telemetry["tool_start"]
+                        )
+                        telemetry["tool_start"] = None
                     if (
                         event.name == "book_appointment"
                         and event.result.get("ok") is True
@@ -490,6 +648,8 @@ class VoiceSession:
                         self.has_new_booking = True
                     metrics.t_tool_end = time.perf_counter()
                     metrics.tool_ms_total += max(0.0, event.duration_ms)
+                    # Fast tools cancel the debounce before any filler plays.
+                    await cancel_micro_ack()
                     await self.transport.send_event(
                         ServerTool(
                             name=event.name,
@@ -528,13 +688,31 @@ class VoiceSession:
             if self._hangup_requested:
                 await self._shielded_terminate(turn_id, self._hangup_reason)
         finally:
+            current = asyncio.current_task()
+            was_cancelling = bool(current is not None and current.cancelling())
+            if telemetry["tool_start"] is not None:
+                telemetry["tool_ms"] += max(
+                    0.0, time.monotonic() - telemetry["tool_start"]
+                )
+                telemetry["tool_start"] = None
+            if micro_ack_task is not None and not micro_ack_task.done():
+                micro_ack_task.cancel()
             if tts_task is not None and not tts_task.done():
                 tts_task.cancel()
+            if micro_ack_task is not None:
+                try:
+                    await micro_ack_task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:  # noqa: BLE001 - filler is best effort
+                    pass
+            if tts_task is not None and not tts_task.done():
                 try:
                     await tts_task
                 except asyncio.CancelledError:
-                    if asyncio.current_task().cancelling():
-                        raise
+                    pass
+            if was_cancelling:
+                raise asyncio.CancelledError
 
     async def _run_tts(
         self,
@@ -542,15 +720,21 @@ class VoiceSession:
         queue: asyncio.Queue,
         metrics: TurnMetrics,
     ) -> None:
+        telemetry = self._turn_telemetry.get(turn_id)
+
         async def text_chunks() -> AsyncIterator[str]:
             while True:
                 item = await queue.get()
                 if item is None:
                     return
-                yield item
+                # Normalize only the text fed to TTS; transcripts/tools keep
+                # their exact original strings.
+                yield normalize_for_tts(item)
 
         # The countdown below starts at the first text chunk, never at turn
         # start, so LLM/tool latency can never trip first_audio_timeout.
+        if telemetry is not None:
+            telemetry["tts_start"] = time.monotonic()
         stream = self._tts_client.synthesize_stream(text_chunks()).__aiter__()
         first_audio_pending = True
         try:
@@ -574,6 +758,14 @@ class VoiceSession:
                     self._audio_bytes.get(turn_id, 0) + len(pcm)
                 )
                 await self.transport.send_audio(pcm, turn_id)
+                if (
+                    telemetry is not None
+                    and telemetry["tts_first_chunk"] is None
+                ):
+                    sent_at = time.monotonic()
+                    telemetry["tts_first_chunk"] = sent_at
+                    if telemetry["first_audio"] is None:
+                        telemetry["first_audio"] = sent_at
         except TTSError as exc:
             logger.error(
                 "tts_error session_id=%s turn_id=%d code=%s",

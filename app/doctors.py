@@ -7,17 +7,17 @@ from typing import Any
 
 from app.config import ClinicConfig, Doctor
 
-DEFAULT_DOCTOR_NAME = "Dr. Meera Nair"
+DEFAULT_DOCTOR_NAME = "Dr. Meera"
 
 # Service-level defaults used when the caller says "any doctor" or gives no
 # preference. Explicit concern words in ``recommend_doctor`` take priority.
 _SERVICE_DOCTOR_DEFAULTS: dict[str, str] = {
-    "Skin Consultation": "Dr. Meera Nair",
-    "Acne & Scar Care": "Dr. Meera Nair",
-    "HydraFacial & Glow": "Dr. Meera Nair",
-    "Laser Treatment": "Dr. Arjun Menon",
-    "Hair & Scalp Consultation": "Dr. Priya Varma",
-    "Pigmentation Care": "Dr. Priya Varma",
+    "Skin Consultation": "Dr. Meera",
+    "Acne & Scar Care": "Dr. Meera",
+    "HydraFacial & Glow": "Dr. Meera",
+    "Laser Treatment": "Dr. Arjun",
+    "Hair & Scalp Consultation": "Dr. Priya",
+    "Pigmentation Care": "Dr. Priya",
 }
 
 _INACTIVE_STATUSES = {"inactive", "disabled", "cancelled", "canceled", "archived"}

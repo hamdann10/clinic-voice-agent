@@ -10,6 +10,11 @@
   const DUCK_BATCHES = 3;
   const DUCK_GAIN = 0.2;
   const DUCK_RESTORE_MS = 800;
+  // Speakerphone echo protection while AI audio is playing/cooling down.
+  // Tune these after testing on a real speakerphone.
+  const BARGE_IN_RMS_THRESHOLD = 0.05;
+  const BARGE_IN_HOLD_FRAMES = 2;
+  const ECHO_COOLDOWN_MS = 200;
   const HANGUP_DRAIN_MS = 5000;
   const DEFAULT_PHONE = "9876543210";
 
@@ -58,6 +63,8 @@
   let loudBatches = 0;
   let ducked = false;
   let duckTimer = null;
+  let echoCooldownUntil = 0;
+  let bargeInHoldRemaining = 0;
   let stopRequested = false;
   let fatalError = false;
   let hangupPending = false;
@@ -373,9 +380,53 @@
     }
   }
 
+  function pcmFrameRms(buffer) {
+    const sampleCount = buffer.byteLength >> 1;
+    if (sampleCount <= 0) {
+      return 0;
+    }
+    const pcm = new Int16Array(buffer, 0, sampleCount);
+    let sumSquares = 0;
+    for (let i = 0; i < sampleCount; i += 1) {
+      const value = pcm[i] / 32768;
+      sumSquares += value * value;
+    }
+    return Math.sqrt(sumSquares / sampleCount);
+  }
+
+  function echoGateActive() {
+    return state === "speaking" || performance.now() < echoCooldownUntil;
+  }
+
+  function startEchoCooldown() {
+    echoCooldownUntil = performance.now() + ECHO_COOLDOWN_MS;
+    bargeInHoldRemaining = 0;
+  }
+
+  function resetEchoGate() {
+    echoCooldownUntil = 0;
+    bargeInHoldRemaining = 0;
+  }
+
   function onCaptureMessage(event) {
     const data = event.data;
     if (data instanceof ArrayBuffer) {
+      if (echoGateActive()) {
+        const rms = pcmFrameRms(data);
+        if (rms >= BARGE_IN_RMS_THRESHOLD) {
+          // Deliberate speech above threshold passes immediately; keep the
+          // gate open briefly so syllable tails are not chopped.
+          bargeInHoldRemaining = BARGE_IN_HOLD_FRAMES;
+        } else if (bargeInHoldRemaining > 0) {
+          bargeInHoldRemaining -= 1;
+        } else {
+          // Hold back soft speakerphone bleed during playback/cooldown.
+          return;
+        }
+      } else {
+        // Normal listening mode: stream microphone frames untouched.
+        bargeInHoldRemaining = 0;
+      }
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(data);
       }
@@ -410,6 +461,7 @@
     sendJson({ type: "playback_done", turn_id: turnId });
     restoreGain();
     setState("listening");
+    startEchoCooldown();
   }
 
   function onAudioEnd(turnId) {
@@ -434,6 +486,7 @@
     if (state === "speaking") {
       setState("listening");
     }
+    startEchoCooldown();
   }
 
   function handleServerAudio(buffer) {
@@ -602,6 +655,7 @@
     playingTurnId = 0;
     pendingPlaybackTurn = null;
     drainedTurnId = null;
+    resetEchoGate();
     muted = false;
     updateMuteButton();
     callBtn.disabled = true;
@@ -633,6 +687,7 @@
     }
     ducked = false;
     loudBatches = 0;
+    resetEchoGate();
     muted = false;
     updateMuteButton();
     closeSocket();
@@ -659,6 +714,7 @@
       clearTimeout(hangupTimer);
       hangupTimer = null;
     }
+    resetEchoGate();
     muted = false;
     updateMuteButton();
     closeSocket();
@@ -703,6 +759,7 @@
     fatalError = false;
     hangupPending = false;
     callStartedAt = null;
+    resetEchoGate();
     stopTimer();
     stopRing();
     setState("idle");

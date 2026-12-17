@@ -33,8 +33,8 @@
   "doctors": [
     {
       "id": "dr_meera_nair",
-      "display_name": "Dr. Meera Nair",
-      "display_name_ml": "ഡോക്ടർ മീര നായർ",
+      "display_name": "Dr. Meera",
+      "display_name_ml": "ഡോക്ടർ മീര",
       "specialty": "Chief Dermatologist (Skin, Acne & Anti-Aging)",
       "specialty_ml": "ചീഫ് ഡെർമറ്റോളജിസ്റ്റ്",
       "aliases": ["meera", "meera nair", "മീര", "മീര നായർ", "ഡോക്ടർ മീര നായർ", "skin", "acne", "anti-aging", "anti aging", "skin doctor", "dermatologist", "ചർമ്മം"],
@@ -43,8 +43,8 @@
     },
     {
       "id": "dr_arjun_menon",
-      "display_name": "Dr. Arjun Menon",
-      "display_name_ml": "ഡോക്ടർ അർജുൻ മേനോൻ",
+      "display_name": "Dr. Arjun",
+      "display_name_ml": "ഡോക്ടർ അർജുൻ",
       "specialty": "Consultant Dermatologist (Laser & Scar Revision)",
       "specialty_ml": "കൺസൾട്ടന്റ് ഡെർമറ്റോളജിസ്റ്റ്",
       "aliases": ["arjun", "arjun menon", "അർജുൻ", "അർജുൻ മേനോൻ", "ഡോക്ടർ അർജുൻ മേനോൻ", "laser", "scar", "scars", "scar revision"],
@@ -53,8 +53,8 @@
     },
     {
       "id": "dr_priya_varma",
-      "display_name": "Dr. Priya Varma",
-      "display_name_ml": "ഡോക്ടർ പ്രിയ വർമ",
+      "display_name": "Dr. Priya",
+      "display_name_ml": "ഡോക്ടർ പ്രിയ",
       "specialty": "Trichologist & Dermatologist (Hair, Scalp & Pigmentation)",
       "specialty_ml": "ട്രൈക്കോളജിസ്റ്റ് & ഡെർമറ്റോളജിസ്റ്റ്",
       "aliases": ["priya", "priya varma", "പ്രിയ", "പ്രിയ വർമ", "പ്രിയ വർമ്മ", "ഡോക്ടർ പ്രിയ വർമ", "hair", "scalp", "pigmentation", "trichologist"],
@@ -64,9 +64,9 @@
   ],
   "keyterms": [
     "Dero Skin Clinic",
-    "Dr. Meera Nair",
-    "Dr. Arjun Menon",
-    "Dr. Priya Varma",
+    "Dr. Meera",
+    "Dr. Arjun",
+    "Dr. Priya",
     "Edappally",
     "Kochi",
     "മറ്റന്നാൾ",

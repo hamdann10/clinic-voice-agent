@@ -1,5 +1,7 @@
 import asyncio
 import json
+import logging
+import re
 import time
 from typing import AsyncIterator
 
@@ -415,30 +417,14 @@ async def test_final_transcript_runs_turn_and_writes_metrics(tmp_path, cfg):
     await asyncio.wait_for(run_task, timeout=1.0)
 
 
-async def test_tool_call_plays_checking_filler_before_tts(tmp_path, cfg):
+async def test_slow_tool_call_plays_checking_filler_once_before_tts(
+    tmp_path, cfg
+):
     transport = FakeTransport()
     stt = FakeSTT([STTFinal(utterance_idx=0, text="എനിക്ക് appointment വേണം")])
-    tts = FakeTTS(["ശരി", "ശരി"])
-    brain = ScriptedBrain(
-        [
-            [
-                BrainToolStarted(name="check_availability", arguments={}),
-                BrainToolFinished(
-                    name="check_availability",
-                    result={
-                        "ok": True,
-                        "date": "2026-11-25",
-                        "slots": [],
-                        "total_free": 0,
-                    },
-                    duration_ms=1.0,
-                ),
-                BrainTextDelta(text="ശരി"),
-                BrainTurnComplete(
-                    spoken_text="ശരി", llm_first_token_ms=0.05, fallback_used=False
-                ),
-            ]
-        ]
+    tts = FakeTTS(["ശരി"])
+    brain = SlowToolBrain(
+        tool_name="check_availability", delay_s=0.4, text="ശരി"
     )
     metrics = MetricsSink(tmp_path / "metrics.jsonl")
     session = build_session(transport, stt, tts, brain, metrics, cfg)
@@ -458,17 +444,170 @@ async def test_tool_call_plays_checking_filler_before_tts(tmp_path, cfg):
         )
     )
     assert ok
-    filler_frame = next(
+    filler_frames = [
         f for f in transport.sent_frames if f[0] == 1 and f[1][0] == 0x02
-    )
+    ]
+    assert len(filler_frames) == 1
     tts_frames = [f for f in transport.sent_frames if f[0] == 1 and f[1][0] == 0x40]
     assert len(tts_frames) >= 1
-    assert transport.sent_frames.index(filler_frame) < transport.sent_frames.index(
+    assert transport.sent_frames.index(filler_frames[0]) < transport.sent_frames.index(
         tts_frames[0]
     )
 
     transport.incoming_queue.put_nowait(ClientStop(type="stop"))
     await asyncio.wait_for(run_task, timeout=1.0)
+
+
+async def test_fast_tool_cancels_micro_ack_before_it_plays(tmp_path, cfg):
+    transport = FakeTransport()
+    stt = FakeSTT([STTFinal(utterance_idx=0, text="എനിക്ക് appointment വേണം")])
+    tts = FakeTTS(["ശരി"])
+    brain = ScriptedBrain(
+        [
+            [
+                BrainToolStarted(name="check_availability", arguments={}),
+                BrainToolFinished(
+                    name="check_availability",
+                    result={
+                        "ok": True,
+                        "date": "2026-11-25",
+                        "slots": [],
+                        "total_free": 0,
+                    },
+                    duration_ms=1.0,
+                ),
+                BrainTextDelta(text="ശരി"),
+                BrainTurnComplete(
+                    spoken_text="ശരി",
+                    llm_first_token_ms=0.05,
+                    fallback_used=False,
+                ),
+            ]
+        ]
+    )
+    metrics = MetricsSink(tmp_path / "metrics.jsonl")
+    session = build_session(transport, stt, tts, brain, metrics, cfg)
+
+    run_task = asyncio.create_task(session.run())
+    ok = await wait_until(
+        lambda: any(
+            f[0] == 1 and f[1][0] == 0x40 for f in transport.sent_frames
+        )
+    )
+    assert ok
+    filler_frames = [
+        f
+        for f in transport.sent_frames
+        if f[0] == 1 and f[1][0] in (0x02, 0x03)
+    ]
+    assert filler_frames == []
+
+    transport.incoming_queue.put_nowait(ClientStop(type="stop"))
+    await asyncio.wait_for(run_task, timeout=1.0)
+
+
+async def test_missing_micro_ack_wav_logs_ascii_warning_and_continues(
+    tmp_path, cfg, caplog
+):
+    transport = FakeTransport()
+    stt = FakeSTT([STTFinal(utterance_idx=0, text="എനിക്ക് appointment വേണം")])
+    tts = FakeTTS(["ശരി"])
+    brain = SlowToolBrain(
+        tool_name="check_availability", delay_s=0.4, text="ശരി"
+    )
+    metrics = MetricsSink(tmp_path / "metrics.jsonl")
+    session = build_session(transport, stt, tts, brain, metrics, cfg)
+    session.fillers = FakeFillerBank(
+        {
+            "greeting": b"\x01" * 4800,
+            "still_there": b"\x04" * 4800,
+            "tech_error": b"\x05" * 4800,
+        }
+    )
+
+    with caplog.at_level(logging.WARNING, logger="app.pipeline.orchestrator"):
+        run_task = asyncio.create_task(session.run())
+        ok = await wait_until(
+            lambda: any(
+                isinstance(e, ServerTranscript)
+                and e.final
+                and e.role == "assistant"
+                for e in transport.sent_events
+            )
+        )
+        assert ok
+        audio_ok = await wait_until(
+            lambda: any(
+                f[0] == 1 and f[1][0] == 0x40
+                for f in transport.sent_frames
+            )
+        )
+        assert audio_ok
+        transport.incoming_queue.put_nowait(ClientStop(type="stop"))
+        await asyncio.wait_for(run_task, timeout=1.0)
+
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "app.pipeline.orchestrator"
+        and "micro_ack_missing" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert warnings[0].isascii()
+
+
+async def test_turn_metrics_log_line_is_ascii_and_pii_free(
+    tmp_path, cfg, caplog
+):
+    transport = FakeTransport()
+    stt = FakeSTT(
+        [STTFinal(utterance_idx=0, text="എന്റെ പേര് Rahul, നമ്പർ 9876543210")]
+    )
+    tts = FakeTTS(["ശരി"])
+    brain = ScriptedBrain(
+        [
+            [
+                BrainTextDelta(text="ശരി"),
+                BrainTurnComplete(
+                    spoken_text="ശരി",
+                    llm_first_token_ms=0.05,
+                    fallback_used=False,
+                ),
+            ]
+        ]
+    )
+    metrics = MetricsSink(tmp_path / "metrics.jsonl")
+    session = build_session(transport, stt, tts, brain, metrics, cfg)
+
+    with caplog.at_level(logging.INFO, logger="app.pipeline.orchestrator"):
+        run_task = asyncio.create_task(session.run())
+        ok = await wait_until(
+            lambda: any(
+                f[0] == 1 and f[1][0] == 0x40
+                for f in transport.sent_frames
+            )
+        )
+        assert ok
+        transport.incoming_queue.put_nowait(ClientStop(type="stop"))
+        await asyncio.wait_for(run_task, timeout=1.0)
+
+    lines = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "app.pipeline.orchestrator"
+        and record.getMessage().startswith("turn_metrics ")
+        and "turn=1 " in record.getMessage()
+    ]
+    assert len(lines) == 1
+    line = lines[0]
+    assert line.isascii()
+    assert re.fullmatch(
+        r"turn_metrics turn=1 stt_ms=\d+ llm_ttft_ms=\d+ tool=none "
+        r"tool_ms=0 tts_ttfb_ms=\d+ total_ms=\d+ interrupted=false",
+        line,
+    )
+    assert "Rahul" not in line
+    assert "9876543210" not in line
 
 
 async def test_slow_booking_tool_does_not_trip_first_audio_timeout(

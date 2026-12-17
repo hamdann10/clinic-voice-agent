@@ -135,7 +135,7 @@ async def test_book_appointment_success(memory_store, cfg, fixed_clock):
     assert result["already_existed"] is False
     assert result["time"] == "10:30"
     assert result["date"] == "2026-11-25"
-    assert result["doctor"] == "Dr. Meera Nair"
+    assert result["doctor"] == "Dr. Meera"
     assert result["doctor_ml"] == meera.display_name_ml
     assert result["booking_id"] in executor.successful_booking_ids
     assert len(memory_store.bookings) == 1
@@ -169,8 +169,8 @@ async def test_book_appointment_sends_canonical_doctor_to_store(
     )
 
     assert result["ok"] is True
-    assert result["doctor"] == "Dr. Priya Varma"
-    assert store.kwargs["doctor"] == "Dr. Priya Varma"
+    assert result["doctor"] == "Dr. Priya"
+    assert store.kwargs["doctor"] == "Dr. Priya"
 
 
 async def test_check_availability_any_doctor_uses_service_match(
@@ -190,8 +190,8 @@ async def test_check_availability_any_doctor_uses_service_match(
     )
 
     assert result["ok"] is True
-    assert result["doctor"] == "Dr. Priya Varma"
-    assert all(slot["doctor"] == "Dr. Priya Varma" for slot in result["slots"])
+    assert result["doctor"] == "Dr. Priya"
+    assert all(slot["doctor"] == "Dr. Priya" for slot in result["slots"])
 
 
 async def test_book_appointment_retry_is_idempotent(
