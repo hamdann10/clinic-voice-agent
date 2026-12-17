@@ -72,9 +72,12 @@ CALL_ENDING_RULES = (
 
 CALLER_PHONE_CONTEXT = (
     "The caller is phoning from {phone}; use this as the booking phone. Do not "
-    "ask them to say or read back the number. In the final confirmation ask "
-    "'വിളിച്ച നമ്പറിൽ തന്നെയാണോ?' once, and use this number if they confirm. "
-    "If they give a different number, use that number."
+    "ask them to say or read back the number. In the final confirmation put "
+    "this number first with a single question such as "
+    "'വിളിച്ച ഈ നമ്പറിൽ തന്നെ നാളെ ഉച്ചയ്ക്ക് 2 മണിക്ക് Skin Consultation ബുക്ക് ചെയ്യട്ടെ?' "
+    "and never add a second question after ബുക്ക് ചെയ്യട്ടെ. If they confirm, "
+    "use this number; if they say it is for a different number, ask only "
+    "'ശരി, നമ്പർ ഒന്ന് പറയാമോ?' and use that number."
 )
 
 APPOINTMENT_CHANGES_RULES = (

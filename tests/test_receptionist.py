@@ -75,12 +75,18 @@ def test_system_prompt_collects_name_without_speaking_it(cfg, fixed_clock):
     assert "book_appointment.patient_name" in prompt
     assert "log_callback_request notes" in prompt
     assert (
-        "നാളെ ഉച്ചയ്ക്ക് 2 മണിക്ക് Dr. Meera-നെ Skin Consultation "
-        "ബുക്ക് ചെയ്യട്ടെ? വിളിച്ച നമ്പറിൽ തന്നെയാണോ?"
+        "Phone known? Ask once: വിളിച്ച ഈ നമ്പറിൽ തന്നെ നാളെ ഉച്ചയ്ക്ക് "
+        "2 മണിക്ക് Skin Consultation ബുക്ക് ചെയ്യട്ടെ?\n"
     ) in prompt
     assert (
         "Phone just collected? Ask once: നാളെ ഉച്ചയ്ക്ക് 2 മണിക്ക് "
-        "Dr. Meera-നെ Skin Consultation ബുക്ക് ചെയ്യട്ടെ?\n"
+        "Skin Consultation ബുക്ക് ചെയ്യട്ടെ?\n"
+    ) in prompt
+    assert "വിളിച്ച നമ്പറിൽ തന്നെയാണോ?" not in prompt
+    assert "ശരി, നമ്പർ ഒന്ന് പറയാമോ?" in prompt
+    assert (
+        "Receptionist: വിളിച്ച ഈ നമ്പറിൽ തന്നെ നാളെ വൈകുന്നേരം 4:30-ന് "
+        "Dr. Meera-നെ Skin Consultation ബുക്ക് ചെയ്യട്ടെ?"
     ) in prompt
     assert (
         "ശരി, നാളെ ഉച്ചയ്ക്ക് 2 മണിക്ക് Dr. Meera-നെ Skin "
@@ -115,7 +121,12 @@ def test_system_prompt_asks_doctor_first_and_lists_active_roster(cfg, fixed_cloc
 def test_caller_phone_context_keeps_number_confirmation():
     text = CALLER_PHONE_CONTEXT.format(phone="9876543210")
 
-    assert "വിളിച്ച നമ്പറിൽ തന്നെയാണോ?" in text
+    assert (
+        "വിളിച്ച ഈ നമ്പറിൽ തന്നെ നാളെ ഉച്ചയ്ക്ക് 2 മണിക്ക് "
+        "Skin Consultation ബുക്ക് ചെയ്യട്ടെ?"
+    ) in text
+    assert "വിളിച്ച നമ്പറിൽ തന്നെയാണോ?" not in text
+    assert "ശരി, നമ്പർ ഒന്ന് പറയാമോ?" in text
     assert "Do not ask them to say or read back the number" in text
     assert "different number" in text
 
