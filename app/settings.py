@@ -25,7 +25,7 @@ class Settings(BaseSettings):
     groq_model: str = "openai/gpt-oss-120b"
     groq_fallback_model: str = "openai/gpt-oss-20b"
     groq_reasoning_effort: Literal["low", "medium", "high"] = "low"
-    groq_temperature: float = Field(0.3, ge=0.0, le=1.0)
+    groq_temperature: float = Field(0.1, ge=0.0, le=1.0)
     groq_timeout_s: float = 10.0
     booking_store: Literal["google", "memory"] = "google"
     google_service_account_file: Path = Path("credentials/service_account.json")

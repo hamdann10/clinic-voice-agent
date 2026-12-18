@@ -10,7 +10,7 @@
   "slot_minutes": 15,
   "booking_horizon_days": 14,
   "min_lead_minutes": 30,
-  "max_slots_offered": 3,
+  "max_slots_offered": 2,
   "default_service": "Skin Consultation",
   "services": [
     { "name": "Skin Consultation", "duration_minutes": 30, "active": true },

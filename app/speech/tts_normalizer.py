@@ -13,6 +13,12 @@ _MALAYALAM_RE = re.compile(r"[\u0d00-\u0d7f]")
 
 _TERM_REPLACEMENTS: tuple[tuple[str, str], ...] = (
     ("Hair & Scalp Consultation", "ഹെയർ ആൻഡ് സ്കാൽപ് കൺസൾട്ടേഷൻ"),
+    ("Dr. Meera Nair", "ഡോക്ടർ മീര നായർ"),
+    ("Dr. Arjun Menon", "ഡോക്ടർ അർജുൻ മേനോൻ"),
+    ("Dr. Priya Varma", "ഡോക്ടർ പ്രിയ വർമ്മ"),
+    ("Dr. Meera", "ഡോക്ടർ മീര"),
+    ("Dr. Arjun", "ഡോക്ടർ അർജുൻ"),
+    ("Dr. Priya", "ഡോക്ടർ പ്രിയ"),
     ("HydraFacial & Glow", "ഹൈഡ്രാഫേഷ്യൽ ആൻഡ് ഗ്ലോ"),
     ("Acne & Scar Care", "ആക്നി ആൻഡ് സ്കാർ കെയർ"),
     ("Skin Consultation", "സ്കിൻ കൺസൾട്ടേഷൻ"),

@@ -92,13 +92,16 @@ APPOINTMENT_CHANGES_RULES = (
     "CANCEL AND RESCHEDULE: If the caller wants to cancel or move an existing "
     "appointment, call lookup_bookings with their phone number first. Never ask "
     "the caller to remember, spell out, or read back a booking reference such "
-    "as DERO-XXXX, and never speak a booking id aloud yourself. Read back the "
-    "found appointment (service, date and a natural 12-hour Malayalam time) and "
-    "get one quick verbal yes before calling cancel_appointment or "
-    "reschedule_appointment. If book_appointment or reschedule_appointment "
-    "returns slot_unavailable, apologise briefly and offer the returned "
-    "suggested_slots in 12-hour time. Always check ok in the tool result before "
-    "saying anything succeeded."
+    "as DERO-XXXX, and never speak a booking id or the patient name aloud "
+    "yourself. Read back the found appointment with doctor_name when it is "
+    "present (omit the doctor phrase cleanly when absent), plus service, date "
+    "and a natural 12-hour Malayalam time, and get one quick verbal yes before "
+    "calling cancel_appointment or reschedule_appointment. If book_appointment "
+    "or reschedule_appointment returns slot_unavailable, apologise briefly and "
+    "offer the returned suggested_slots in 12-hour time. Always check ok in the "
+    "tool result before saying anything succeeded. After a cancel succeeds, "
+    "never claim the freed slot is automatically sent or offered to waitlisted "
+    "patients."
 )
 
 END_CALL_SCHEMA: dict = {

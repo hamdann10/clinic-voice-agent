@@ -434,11 +434,14 @@ class ClinicBotStore(BookingStore):
         data = await self._request(
             "GET", "/internal/availability", params=params
         )
-        if not data.get("ok"):
+        if data.get("ok") is not True:
             return data
 
         clinic_open = bool(data.get("clinic_open", True))
         raw_slots = data.get("slots") or []
+        # Keep every returned slot (up to 18 thirty-minute slots across
+        # 09:00-13:00 and 14:00-19:00); never slice or truncate here so the
+        # LLM can verify any requested time across the full day.
         slots: list[dict] = []
         if clinic_open and isinstance(raw_slots, (list, tuple)):
             for item in raw_slots:
@@ -499,7 +502,7 @@ class ClinicBotStore(BookingStore):
         data = await self._request(
             "GET", "/internal/bookings", params={"phone": normalized}
         )
-        if not data.get("ok"):
+        if data.get("ok") is not True:
             return data
 
         raw = data.get("bookings")
@@ -542,6 +545,9 @@ class ClinicBotStore(BookingStore):
             "service": str(
                 item.get("service") or item.get("treatment") or ""
             ),
+            "doctor_name": str(
+                item.get("doctor_name") or item.get("doctor") or ""
+            ).strip(),
             "appointment_date": str(
                 item.get("appointment_date") or item.get("date") or ""
             ),
@@ -605,7 +611,7 @@ class ClinicBotStore(BookingStore):
         data = await self._request(
             "POST", BOOKING_PATH, payload=payload
         )
-        if not data.get("ok"):
+        if data.get("ok") is not True:
             _log_outcome(BOOKING_PATH, data)
             return data
 
@@ -655,7 +661,7 @@ class ClinicBotStore(BookingStore):
         data = await self._request(
             "POST", "/internal/voice-booking", payload=payload
         )
-        if not data.get("ok"):
+        if data.get("ok") is not True:
             return data
         return {"ok": True, "logged": True, "phone": normalized}
 
@@ -709,7 +715,7 @@ class ClinicBotStore(BookingStore):
         data = await self._request(
             "POST", CANCEL_PATH, payload=payload
         )
-        if not data.get("ok"):
+        if data.get("ok") is not True:
             _log_outcome(CANCEL_PATH, data)
             return data
         result = {
@@ -748,7 +754,7 @@ class ClinicBotStore(BookingStore):
         data = await self._request(
             "POST", RESCHEDULE_PATH, payload=payload
         )
-        if not data.get("ok"):
+        if data.get("ok") is not True:
             _log_outcome(RESCHEDULE_PATH, data)
             return data
 
@@ -811,7 +817,7 @@ class ClinicBotStore(BookingStore):
         data = await self._request(
             "POST", "/internal/voice-callback", payload=payload
         )
-        if not data.get("ok"):
+        if data.get("ok") is not True:
             return data
         return {
             "ok": True,
@@ -873,7 +879,7 @@ class ClinicBotStore(BookingStore):
         data = await self.check_availability(
             query.date.isoformat(), service=service
         )
-        if not data.get("ok"):
+        if data.get("ok") is not True:
             self._raise_for_error(data)
 
         target = doctor or self._default_doctor()
@@ -926,7 +932,7 @@ class ClinicBotStore(BookingStore):
             notes=req.reason,
             doctor=doctor.display_name if doctor else "",
         )
-        if not data.get("ok"):
+        if data.get("ok") is not True:
             code = str(data.get("error") or "store_unavailable")
             if code == "slot_unavailable":
                 raise SlotUnavailableError(
@@ -964,7 +970,7 @@ class ClinicBotStore(BookingStore):
             reason=req.notes,
         )
         assert isinstance(data, dict)
-        if not data.get("ok"):
+        if data.get("ok") is not True:
             self._raise_for_error(data)
         return CallbackResult(
             callback_id=str(data.get("callback_id") or CallbackResult.new_id()),

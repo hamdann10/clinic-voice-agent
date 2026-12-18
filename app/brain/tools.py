@@ -201,6 +201,21 @@ TOOL_SCHEMAS: list[dict] = [
                         "type": "string",
                         "description": "Short English summary of what the caller needs",
                     },
+                    "patient_name": {
+                        "type": "string",
+                        "description": (
+                            "Caller's name for the callback record; never "
+                            "speak it aloud. Optional, defaults to empty."
+                        ),
+                    },
+                    "preferred_time": {
+                        "type": "string",
+                        "description": (
+                            "When the caller prefers staff to call back, as "
+                            "HH:MM 24-hour or a short phrase. Optional, "
+                            "defaults to empty."
+                        ),
+                    },
                 },
                 "required": ["phone_number", "notes"],
             },
@@ -229,6 +244,8 @@ class _BookArgs(BaseModel):
 class _CallbackArgs(BaseModel):
     phone_number: str
     notes: str = ""
+    patient_name: str | None = ""
+    preferred_time: str | None = ""
 
 
 def _pydantic_message(exc: ValidationError) -> str:
@@ -711,10 +728,59 @@ class ToolExecutor:
             return error
         assert isinstance(args, _CallbackArgs)
 
+        notes = (args.notes or "").strip()
+        patient_name = (args.patient_name or "").strip()
+        preferred_time = (args.preferred_time or "").strip()
+
+        # clinic-bot exposes the keyword-style request_callback API, so use it
+        # directly and forward every callback field (existing stores without it
+        # keep using the legacy CallbackRequest log_callback path).
+        requester = getattr(self._store, "request_callback", None)
+        if callable(requester):
+            try:
+                data = await requester(
+                    phone=args.phone_number,
+                    patient_name=patient_name,
+                    reason=notes,
+                    preferred_time=preferred_time,
+                )
+            except BookingValidationError as exc:
+                return {
+                    "ok": False,
+                    "error": exc.code,
+                    "message": str(exc),
+                }
+            except StoreUnavailableError:
+                return {
+                    "ok": False,
+                    "error": "store_unavailable",
+                    "message": "The booking system is temporarily unavailable.",
+                }
+            if not isinstance(data, dict) or data.get("ok") is not True:
+                code = (
+                    str(data.get("error") or "store_unavailable")
+                    if isinstance(data, dict)
+                    else "store_unavailable"
+                )
+                message = (
+                    str(data.get("message") or "")
+                    if isinstance(data, dict)
+                    else ""
+                )
+                return {
+                    "ok": False,
+                    "error": code,
+                    "message": message or "Callback request failed.",
+                }
+            return {
+                "ok": True,
+                "callback_id": str(data.get("callback_id") or ""),
+            }
+
         try:
             request = CallbackRequest(
                 phone_number=args.phone_number,
-                notes=args.notes,
+                notes=notes,
                 session_id=self._session_id,
             )
         except BookingValidationError as exc:

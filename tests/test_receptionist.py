@@ -16,6 +16,7 @@ from app.brain.llm import (
     ScriptedLLMClient,
 )
 from app.brain.receptionist import (
+    APPOINTMENT_CHANGES_RULES,
     BRAIN_TOOL_SCHEMAS,
     BrainTextDelta,
     BrainToolFinished,
@@ -27,7 +28,7 @@ from app.brain.receptionist import (
     ReceptionistBrain,
 )
 from app.brain.prompts import build_system_prompt
-from app.brain.tools import ToolExecutor
+from app.brain.tools import TOOL_SCHEMAS, ToolExecutor
 from app.clock import FixedClock
 from app.speech.tts_normalizer import normalize_for_tts
 
@@ -99,12 +100,13 @@ def test_system_prompt_collects_name_without_speaking_it(cfg, fixed_clock):
     ) in prompt
     assert (
         "ശരി, <DAY_LABEL> <PERIOD_AND_12H_TIME> ബുക്ക് ചെയ്തിട്ടുണ്ട്. "
-        "വിവരങ്ങൾ വാട്സ്ആപ്പിൽ അയച്ചിട്ടുണ്ട്."
+        "ഈ നമ്പറിൽ വാട്സ്ആപ്പുണ്ടെങ്കിൽ വിവരങ്ങൾ എത്തും."
     ) in prompt
     assert (
-        "ശരി, അപ്പോയിന്റ്മെന്റ് പുതിയ സമയത്തേക്ക് മാറ്റിയിട്ടുണ്ട്. "
-        "വിവരങ്ങൾ വാട്സ്ആപ്പിൽ അയച്ചിട്ടുണ്ട്."
+        "ശരി, അപ്പോയിന്റ്മെന്റ് <DAY_LABEL> <PERIOD_AND_12H_TIME>-ലേക്ക് "
+        "മാറ്റിയിട്ടുണ്ട്. ഈ നമ്പറിൽ വാട്സ്ആപ്പുണ്ടെങ്കിൽ വിവരങ്ങൾ എത്തും."
     ) in prompt
+    assert "വിവരങ്ങൾ വാട്സ്ആപ്പിൽ അയച്ചിട്ടുണ്ട്." not in prompt
     assert "[Name]" not in prompt
     assert "quick buttons" not in prompt
 
@@ -167,6 +169,33 @@ def test_system_prompt_removes_hardcoded_example_times_and_adds_mapping(
         "that exact requested time is unavailable BEFORE offering any "
         "alternatives"
     ) in prompt
+
+
+def test_appointment_changes_rules_cover_doctor_readback_and_waitlist():
+    assert "doctor_name" in APPOINTMENT_CHANGES_RULES
+    assert "patient name" in APPOINTMENT_CHANGES_RULES
+    assert (
+        "never claim the freed slot is automatically sent or offered to "
+        "waitlisted patients" in APPOINTMENT_CHANGES_RULES
+    )
+
+
+def test_callback_tool_schema_has_optional_patient_and_preferred_time():
+    schema = next(
+        item
+        for item in TOOL_SCHEMAS
+        if item["function"]["name"] == "log_callback_request"
+    )
+    params = schema["function"]["parameters"]
+    assert set(params["properties"]) == {
+        "phone_number",
+        "notes",
+        "patient_name",
+        "preferred_time",
+    }
+    assert params["properties"]["patient_name"]["type"] == "string"
+    assert params["properties"]["preferred_time"]["type"] == "string"
+    assert params["required"] == ["phone_number", "notes"]
 
 
 def test_brain_tool_descriptions_include_time_mapping():
@@ -991,3 +1020,326 @@ def test_prompt_forbids_proactive_future_date_checks(cfg, fixed_clock):
     ) in prompt
     assert "Only check another day if the current day is full or closed" in prompt
     assert "use the next open day" not in prompt
+
+
+# ---- clinic-bot audit fixes: full-day slots, race, cancel, guardrails -----
+
+
+def test_system_prompt_full_day_slot_and_race_rules(cfg, fixed_clock):
+    prompt = build_system_prompt(cfg, fixed_clock.now())
+
+    # Full-day availability: full returned list checked, never read aloud.
+    assert "up to 18 thirty-minute slots" in prompt
+    assert "NEVER read all 18 slots aloud" in prompt
+    assert "1 morning, 1 afternoon/evening" in prompt
+    assert "2 spread-out open options" in prompt
+    assert (
+        "Check that exact time directly against the full returned list"
+        in prompt
+    )
+    # Double-booking race: ok must be true even on HTTP 200.
+    assert 'HTTP 200 with "ok": false is a failure' in prompt
+    assert (
+        "ആ സമയം ഇപ്പോൾ ബുക്ക് ആയിപ്പോയി. പകരം <SUGGESTED_1> അല്ലെങ്കിൽ "
+        "<SUGGESTED_2> ഒഴിവുണ്ട്, ഏതാണ് സൗകര്യം?"
+    ) in prompt
+    assert "display_time" in prompt
+
+
+def test_system_prompt_cancel_readback_and_no_waitlist_claim(cfg, fixed_clock):
+    prompt = build_system_prompt(cfg, fixed_clock.now())
+
+    assert (
+        "<DAY_LABEL> <PERIOD_AND_12H_TIME> <DOCTOR_NAME>-ന്റെ <SERVICE> "
+        "അപ്പോയിന്റ്മെന്റ് ആണോ ക്യാൻസൽ ചെയ്യേണ്ടത്?"
+    ) in prompt
+    assert "omit the <DOCTOR_NAME>-ന്റെ phrase cleanly" in prompt
+    assert (
+        "ശരി, <DAY_LABEL> <PERIOD_AND_12H_TIME> അപ്പോയിന്റ്മെന്റ് "
+        "ക്യാൻസൽ ചെയ്തിട്ടുണ്ട്."
+    ) in prompt
+    assert (
+        "NEVER claim that a cancelled slot is automatically sent, offered, "
+        "or released to waitlisted patients"
+    ) in prompt
+    # WhatsApp wording stays conditional; no placeholder numbers or buttons.
+    assert "ഈ നമ്പറിൽ വാട്സ്ആപ്പുണ്ടെങ്കിൽ വിവരങ്ങൾ എത്തും." in prompt
+    assert "വാട്സ്ആപ്പിൽ അയച്ചിട്ടുണ്ട്" not in prompt
+    assert "+91-98470-00000" not in prompt
+    assert "98470" not in prompt
+    assert "quick buttons" not in prompt
+    assert "2 മണിക്ക്" not in prompt
+    # Urgent concerns route to the clinic or a callback, never a fake number.
+    assert "contact the clinic directly" in prompt
+    assert "request_callback" in prompt
+
+
+def test_config_has_no_placeholder_contact_details():
+    from pathlib import Path
+
+    raw = Path("clinic_config.json").read_text(encoding="utf-8")
+
+    assert "98470" not in raw
+    assert "00000" not in raw
+    assert "example.com" not in raw
+    assert "placeholder" not in raw.casefold()
+
+
+@pytest.mark.parametrize(
+    ("english", "malayalam"),
+    [
+        ("Dr. Meera Nair", "ഡോക്ടർ മീര നായർ"),
+        ("Dr. Arjun Menon", "ഡോക്ടർ അർജുൻ മേനോൻ"),
+        ("Dr. Priya Varma", "ഡോക്ടർ പ്രിയ വർമ്മ"),
+    ],
+)
+def test_pre_tts_normalizer_roster_doctor_names(english, malayalam):
+    normalized = normalize_for_tts(f"ശരി, {english}-ന്റെ അപ്പോയിന്റ്മെന്റ് ആണ്.")
+
+    assert malayalam in normalized
+    assert english not in normalized
+    assert "Nair" not in normalized
+    assert "Menon" not in normalized
+    assert "Varma" not in normalized
+
+
+def test_pre_tts_normalizer_leaves_tool_arguments_untouched():
+    arguments = '{"doctor_name": "Dr. Meera Nair", "patient_name": "Rahul"}'
+
+    assert normalize_for_tts(arguments) == arguments
+
+
+_TWENTY_FOUR_HOUR_SLOTS = [
+    "09:00",
+    "09:30",
+    "10:00",
+    "10:30",
+    "11:00",
+    "11:30",
+    "12:00",
+    "12:30",
+    "14:00",
+    "14:30",
+    "15:00",
+    "15:30",
+    "16:00",
+    "16:30",
+    "17:00",
+    "17:30",
+    "18:00",
+    "18:30",
+]
+
+
+async def test_store_check_availability_keeps_all_eighteen_slots():
+    assert len(_TWENTY_FOUR_HOUR_SLOTS) == 18
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/internal/availability"
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "clinic_open": True,
+                "date": "2026-11-25",
+                "slots": [{"time": item} for item in _TWENTY_FOUR_HOUR_SLOTS],
+            },
+        )
+
+    store = ClinicBotStore(
+        base_url="https://clinic-bot.test",
+        internal_api_key="test-key",
+        transport=httpx.MockTransport(handler),
+    )
+
+    result = await store.check_availability("2026-11-25")
+
+    assert result["ok"] is True
+    assert [slot["time"] for slot in result["slots"]] == _TWENTY_FOUR_HOUR_SLOTS
+    assert len(result["suggested_slots"]) == 18
+    assert result["suggested_slots"][0] == "9:00 AM"
+    assert result["suggested_slots"][-1] == "6:30 PM"
+    await store.aclose()
+
+
+async def test_book_appointment_slot_unavailable_surfaces_display_time(
+    cfg, fixed_clock
+):
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/internal/voice-booking"
+        return httpx.Response(
+            200,
+            json={
+                "ok": False,
+                "error": "slot_unavailable",
+                "suggested_slots": [
+                    {"display_time": "11:30 AM", "time": "11:30"},
+                    {"display_time": "4:00 PM", "time": "16:00"},
+                ],
+            },
+        )
+
+    store = ClinicBotStore(
+        base_url="https://clinic-bot.test",
+        internal_api_key="test-key",
+        transport=httpx.MockTransport(handler),
+    )
+    tools = ToolExecutor(store, cfg, fixed_clock, "sess_slot_race")
+
+    result = await tools.execute(
+        "book_appointment",
+        json.dumps(
+            {
+                "patient_name": "Rahul Menon",
+                "phone_number": "9876543210",
+                "date": "2026-11-25",
+                "time_slot": "10:30",
+                "doctor_name": "meera",
+                "reason": "Skin Consultation",
+            }
+        ),
+    )
+
+    assert result["ok"] is False
+    assert result["error"] == "slot_taken"
+    assert [alt["time"] for alt in result["alternatives"]] == [
+        "11:30 AM",
+        "4:00 PM",
+    ]
+    await store.aclose()
+
+
+async def test_lookup_bookings_exposes_doctor_name_for_readback():
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/internal/bookings"
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "bookings": [
+                    {
+                        "booking_id": "DERO-1001",
+                        "patient_name": "Rahul Menon",
+                        "service": "Skin Consultation",
+                        "appointment_date": "2026-11-25",
+                        "start_time": "16:00",
+                        "status": "confirmed",
+                        "doctor_name": "Dr. Meera Nair",
+                    },
+                    {
+                        "booking_id": "DERO-1002",
+                        "service": "Laser Treatment",
+                        "appointment_date": "2026-11-26",
+                        "start_time": "10:00",
+                        "status": "confirmed",
+                    },
+                ],
+            },
+        )
+
+    store = ClinicBotStore(
+        base_url="https://clinic-bot.test",
+        internal_api_key="test-key",
+        transport=httpx.MockTransport(handler),
+    )
+
+    result = await store.lookup_bookings("9876543210")
+
+    assert result["ok"] is True
+    assert result["bookings"][0]["doctor_name"] == "Dr. Meera Nair"
+    assert result["bookings"][1]["doctor_name"] == ""
+    await store.aclose()
+
+
+async def test_request_callback_always_sends_all_four_fields():
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["path"] = request.url.path
+        captured["payload"] = json.loads(request.content)
+        return httpx.Response(200, json={"ok": True, "callback_id": "CB-77"})
+
+    store = ClinicBotStore(
+        base_url="https://clinic-bot.test",
+        internal_api_key="test-key",
+        transport=httpx.MockTransport(handler),
+    )
+
+    minimal = await store.request_callback(phone="9876543210")
+
+    assert minimal["ok"] is True
+    assert captured["path"] == "/internal/voice-callback"
+    assert set(captured["payload"]) == {
+        "phone",
+        "patient_name",
+        "reason",
+        "preferred_time",
+    }
+    assert captured["payload"]["phone"] == "919876543210"
+
+    full = await store.request_callback(
+        phone="9876543210",
+        patient_name="Rahul",
+        reason="wants staff",
+        preferred_time="evening",
+    )
+
+    assert full["ok"] is True
+    assert captured["payload"] == {
+        "phone": "919876543210",
+        "patient_name": "Rahul",
+        "reason": "wants staff",
+        "preferred_time": "evening",
+    }
+    await store.aclose()
+
+
+async def test_callback_tool_payload_keeps_all_four_fields(cfg, fixed_clock):
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["payload"] = json.loads(request.content)
+        return httpx.Response(200, json={"ok": True, "callback_id": "CB-88"})
+
+    store = ClinicBotStore(
+        base_url="https://clinic-bot.test",
+        internal_api_key="test-key",
+        transport=httpx.MockTransport(handler),
+    )
+    tools = ToolExecutor(store, cfg, fixed_clock, "sess_cb")
+
+    result = await tools.execute(
+        "log_callback_request",
+        json.dumps(
+            {"phone_number": "9876543210", "notes": "caller wants staff"}
+        ),
+    )
+
+    assert result["ok"] is True
+    assert captured["payload"] == {
+        "phone": "919876543210",
+        "patient_name": "",
+        "reason": "caller wants staff",
+        "preferred_time": "",
+    }
+
+    full = await tools.execute(
+        "log_callback_request",
+        json.dumps(
+            {
+                "phone_number": "9876543210",
+                "notes": "caller wants staff",
+                "patient_name": "Rahul",
+                "preferred_time": "evening",
+            }
+        ),
+    )
+
+    assert full["ok"] is True
+    assert captured["payload"] == {
+        "phone": "919876543210",
+        "patient_name": "Rahul",
+        "reason": "caller wants staff",
+        "preferred_time": "evening",
+    }
+    await store.aclose()
